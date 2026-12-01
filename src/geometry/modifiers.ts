@@ -390,34 +390,12 @@ function reverseNonIndexedTriangles(g: THREE.BufferGeometry): void {
   }
 }
 
-// ---------------- noise ----------------
+// ---------------- noise (B3D v4: extracted to ./noise.ts; re-exported for backward compat) ----------------
 
 function clamp01(v: number): number { return v < 0 ? 0 : v > 1 ? 1 : v; }
 function smoothstep(t: number): number { return t * t * (3 - 2 * t); }
 
-/** deterministic integer hash -> [0,1) */
-function hash3(x: number, y: number, z: number, seed: number): number {
-  let h = Math.floor(x) * 374761393 + Math.floor(y) * 668265263 + Math.floor(z) * 2147483647 + Math.floor(seed) * 1013904223;
-  h = (h ^ (h >>> 13)) * 1274126177;
-  h = (h ^ (h >>> 16)) >>> 0;
-  return h / 4294967296;
-}
-
-/** seeded 3D value noise in [-1,1], trilinear smoothstep. */
-export function valueNoise3(x: number, y: number, z: number, seed: number): number {
-  const xi = Math.floor(x); const yi = Math.floor(y); const zi = Math.floor(z);
-  const xf = x - xi; const yf = y - yi; const zf = z - zi;
-  const u = smoothstep(clamp01(xf)); const v = smoothstep(clamp01(yf)); const w = smoothstep(clamp01(zf));
-  const c = (dx: number, dy: number, dz: number): number => hash3(xi + dx, yi + dy, zi + dz, seed) * 2 - 1;
-  const c000 = c(0, 0, 0); const c100 = c(1, 0, 0); const c010 = c(0, 1, 0); const c110 = c(1, 1, 0);
-  const c001 = c(0, 0, 1); const c101 = c(1, 0, 1); const c011 = c(0, 1, 1); const c111 = c(1, 1, 1);
-  const x00 = lerp(c000, c100, u); const x10 = lerp(c010, c110, u);
-  const x01 = lerp(c001, c101, u); const x11 = lerp(c011, c111, u);
-  const y0 = lerp(x00, x10, v); const y1 = lerp(x01, x11, v);
-  return lerp(y0, y1, w);
-}
-
-function lerp(a: number, b: number, t: number): number { return a + (b - a) * t; }
-
+import { hash3, valueNoise3 } from './noise';
+export { hash3, valueNoise3 };
 // re-export noise for tests
 export { valueNoise3 as noise3 };

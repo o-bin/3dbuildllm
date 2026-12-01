@@ -1,7 +1,8 @@
 import type {
-  Axis, BinOp, CallArg, Expr, FnDef, FnStmt, Param, ParamValue, PointBlock, PointStmt, PrimKind,
+  Axis, BinOp, CallArg, Expr, FnDef, FnStmt, LinkAlign, Param, ParamValue, PointBlock, PointStmt, PrimKind,
   Statement, StructParam, VerifyRef,
 } from './ast';
+import { NODE_PROPS } from './ast';
 import { DslError } from './errors';
 import { BUILTIN_NAMES } from './expr';
 import { lex, type Token } from './lexer';
@@ -153,7 +154,7 @@ class Parser {
       return { kind: 'tube', params, block, line, col };
     }
 
-    // B3D v3: anchor <name> at:x,y,z  (invisible local-space reference; 0 triangles)
+    // B3D v3 + v4: anchor <name> at:x,y,z [dir:nx,ny,nz] [up:ux,uy,uz]  (invisible local-space reference; 0 triangles)
     if (word === 'anchor') {
       this.next();
       const nameTok = this.peek();
@@ -163,7 +164,16 @@ class Parser {
       if (this.isKw('at')) this.next(); else this.error(`expected 'at:x,y,z' after anchor name`, this.peek());
       if (this.isSym(':')) this.next();
       const at = this.readVec3();
-      return { kind: 'anchor', name: nameTok.value, at, line, col };
+      // optional oriented-anchor vectors (B3D v4)
+      let dir: [Expr, Expr, Expr] | undefined;
+      let up: [Expr, Expr, Expr] | undefined;
+      for (;;) {
+        if (this.isKw('dir')) { this.next(); if (this.isSym(':')) this.next(); dir = this.readVec3(); continue; }
+        if (this.isKw('up')) { this.next(); if (this.isSym(':')) this.next(); up = this.readVec3(); continue; }
+        break;
+      }
+      const base = { kind: 'anchor' as const, name: nameTok.value, at, line, col };
+      return { ...base, ...(dir ? { dir } : {}), ...(up ? { up } : {}) };
     }
 
     // B3D v3 verifiers (non-destructive contracts; 0 triangles)
@@ -198,6 +208,93 @@ class Parser {
       const b = this.readVerifyRef();
       const min = this.readNamedExprOpt('min', { kind: 'num', value: 0 });
       return { kind: 'verify_apart', a, b, min, line, col };
+    }
+
+    // ---------------- B3D v4: coherence verifiers (non-destructive contracts; 0 triangles) ----------------
+    if (word === 'verify_manifold') {
+      this.next();
+      const node = this.readVerifyRef();
+      return { kind: 'verify_manifold', node, line, col };
+    }
+    if (word === 'verify_connected') {
+      this.next();
+      const node = this.readVerifyRef();
+      const tol = this.readNamedExprOpt('tol', { kind: 'num', value: 0.03 });
+      return { kind: 'verify_connected', node, tol, line, col };
+    }
+    if (word === 'verify_mesh_apart') {
+      this.next();
+      const a = this.readVerifyRef();
+      const b = this.readVerifyRef();
+      const min = this.readNamedExprOpt('min', { kind: 'num', value: 0 });
+      return { kind: 'verify_mesh_apart', a, b, min, line, col };
+    }
+    if (word === 'verify_inside') {
+      this.next();
+      const inner = this.readVerifyRef();
+      const outer = this.readVerifyRef();
+      const margin = this.readNamedExprOpt('margin', { kind: 'num', value: 0.01 });
+      return { kind: 'verify_inside', inner, outer, margin, line, col };
+    }
+    if (word === 'verify_symmetric') {
+      this.next();
+      const node = this.readVerifyRef();
+      // axis:x|y|z (named `axis`, canonical colon) — required
+      let axis: Axis = 'x';
+      if (this.isKw('axis')) { this.next(); if (this.isSym(':')) this.next(); }
+      const axisTok = this.peek();
+      if (axisTok.type !== 'ident' || !AXES.has(axisTok.value as Axis)) this.error(`verify_symmetric axis must be x|y|z`, axisTok);
+      axis = axisTok.value as Axis; this.next();
+      const tol = this.readNamedExprOpt('tol', { kind: 'num', value: 0.01 });
+      return { kind: 'verify_symmetric', node, axis, tol, line, col };
+    }
+    if (word === 'verify_upright') {
+      this.next();
+      const node = this.readVerifyRef();
+      const maxTilt = this.readNamedExprOpt('maxTilt', { kind: 'num', value: 1.0 });
+      return { kind: 'verify_upright', node, maxTilt, line, col };
+    }
+    if (word === 'verify_no_duplicates') {
+      this.next();
+      const node = this.readVerifyRef();
+      const tol = this.readNamedExprOpt('tol', { kind: 'num', value: 0.01 });
+      return { kind: 'verify_no_duplicates', node, tol, line, col };
+    }
+
+    // ---------------- B3D v4: active kinematic assembly ----------------
+    // link <sourceRef> to <targetRef> [align:none|opposite|parallel]
+    if (word === 'link') {
+      this.next();
+      const source = this.readVerifyRef();
+      if (this.isKw('to')) this.next(); else this.error(`expected 'to' in 'link <sourceRef> to <targetRef>'`, this.peek());
+      const target = this.readVerifyRef();
+      let align: LinkAlign = 'none';
+      if (this.isKw('align')) {
+        this.next(); if (this.isSym(':')) this.next();
+        const aTok = this.peek();
+        if (aTok.type !== 'ident' || (aTok.value !== 'none' && aTok.value !== 'opposite' && aTok.value !== 'parallel')) {
+          this.error(`align must be none|opposite|parallel`, aTok);
+        }
+        align = aTok.value as LinkAlign; this.next();
+      }
+      return { kind: 'link', source, target, align, line, col };
+    }
+    // link_span <barNode> from <refA> to <refB> [axis:x|y|z]
+    if (word === 'link_span') {
+      this.next();
+      const bar = this.readVerifyRef();
+      if (this.isKw('from')) this.next(); else this.error(`expected 'from' in 'link_span <bar> from <a> to <b>'`, this.peek());
+      const a = this.readVerifyRef();
+      if (this.isKw('to')) this.next(); else this.error(`expected 'to' in 'link_span <bar> from <a> to <b>'`, this.peek());
+      const b = this.readVerifyRef();
+      let axis: Axis = 'y';
+      if (this.isKw('axis')) {
+        this.next(); if (this.isSym(':')) this.next();
+        const axisTok = this.peek();
+        if (axisTok.type !== 'ident' || !AXES.has(axisTok.value as Axis)) this.error(`link_span axis must be x|y|z`, axisTok);
+        axis = axisTok.value as Axis; this.next();
+      }
+      return { kind: 'link_span', bar, a, b, axis, line, col };
     }
 
     // transforms & organization
@@ -654,10 +751,11 @@ class Parser {
       const v = this.readVecN(3);
       return { kind: 'at', x: v[0]!, y: v[1]!, z: v[2]!, line, col };
     }
-    // named node + optional `.anchor` / child chains
+    // B3D v4 `scene` keyword: whole-scene reference
     const first = this.peek();
     if (first.type !== 'ident') this.error(`expected node name or 'at:x,y,z' in verifier`, first);
     this.next();
+    if (first.value === 'scene') return { kind: 'scene', line, col };
     const path: string[] = [first.value];
     while (this.isSym('.')) {
       this.next();
@@ -894,6 +992,22 @@ class Parser {
     if (t.type === 'number') { this.next(); return { kind: 'num', value: Number(t.value) }; }
     if (t.type === 'ident') {
       this.next();
+      // B3D v4 read-only node geometry: `node.prop` / `node.child.prop` (Phase-3 assert only)
+      if (this.isSym('.')) {
+        const segs: string[] = [];
+        while (this.isSym('.')) {
+          this.next();
+          const seg = this.peek();
+          if (seg.type !== 'ident') this.error(`expected identifier after '.'`, seg);
+          this.next();
+          segs.push(seg.value);
+        }
+        const last = segs[segs.length - 1]!;
+        if (!NODE_PROPS.has(last)) {
+          this.error(`unknown node property '${last}' (known: ${[...NODE_PROPS].join(', ')}); node props are read-only and only valid in \`assert\``, t);
+        }
+        return { kind: 'nodeProp', path: [t.value, ...segs.slice(0, -1)], prop: last as never, line: t.line, col: t.col };
+      }
       // builtin call: ident '(' args ')'
       if (this.isSym('(')) {
         this.next();
@@ -928,6 +1042,10 @@ const KEYWORDS = new Set<string>([
   // B3D v3
   'fn', 'return', 'tube', 'anchor', 'assert',
   'verify_touch', 'verify_seated', 'verify_grounded', 'verify_apart',
+  // B3D v4
+  'link', 'link_span',
+  'verify_manifold', 'verify_connected', 'verify_mesh_apart', 'verify_inside',
+  'verify_symmetric', 'verify_upright', 'verify_no_duplicates',
 ]);
 
 function findParam(params: Param[], key: string): Param | undefined {

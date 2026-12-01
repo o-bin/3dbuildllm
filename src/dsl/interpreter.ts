@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type {
-  Axis, CallArg, ContractKind, DeformType, Expr, Falloff, FnDef, Param, PointBlock, PointStmt, PrimKind,
+  Axis, CallArg, ContractKind, DeformType, Expr, Falloff, FnDef, LinkAlign, NodeProp, Param, PointBlock, PointStmt, PrimKind,
   SculptMode, Statement, StructParam, VerifyRef,
 } from './ast';
 import { DslError } from './errors';
@@ -23,6 +23,10 @@ import {
   triangleCount,
   type DeformAxis,
 } from '../geometry/modifiers';
+import {
+  aabbSeparation, buildTriangleBVH, collectMeshes, manifoldReport, meshApart, meshSignature, meshWorldTriangles,
+  pointInsideMeshBvh, pointToMeshDistBvh, symmetricCheck, trisAABB, type WorldTri,
+} from '../geometry/meshQuery';
 
 // ---------------- materials (B3D v3: opacity + emissive) ----------------
 
@@ -71,6 +75,8 @@ interface BaseNode {
   material: MaterialSpec;
   /** B3D v3 invisible local-space reference points (name -> local Vector3); 0 triangles. */
   anchors: Map<string, THREE.Vector3>;
+  /** B3D v4 oriented-anchor data (name -> local `dir`/`up`); 0 triangles. `anchors` keeps `at`. */
+  anchorOrient: Map<string, AnchorOrientation>;
   /** parent in scene forest (set after build); world matrix = root->leaf product. */
   parent?: SceneNode;
 }
@@ -81,6 +87,9 @@ export type SceneNode = MeshNode | GroupNode;
 
 /** B3D v3 scoped node-reference map entry. */
 export interface NodeRef { node: SceneNode; }
+
+/** B3D v4 oriented-anchor local-space `dir`/`up` (defaults dir:(0,1,0) up:(0,0,1)). */
+export interface AnchorOrientation { dir: THREE.Vector3; up: THREE.Vector3; }
 
 interface Scope {
   vars: Map<string, number>;
@@ -127,7 +136,8 @@ type ResolvedRef =
   | { type: 'point'; point: THREE.Vector3 }
   | { type: 'anchor'; node: SceneNode; anchor: string }
   | { type: 'node'; node: SceneNode }
-  | { type: 'missing'; name: string };
+  | { type: 'missing'; name: string }
+  | { type: 'scene' };
 
 interface PendingContract {
   kind: ContractKind;
@@ -148,6 +158,47 @@ interface PendingContract {
   node?: ResolvedRef;
   // verify_apart
   min?: number;
+  // ---- B3D v4 ----
+  // verify_inside
+  inner?: ResolvedRef;
+  outer?: ResolvedRef;
+  margin?: number;
+  // verify_symmetric
+  axis?: Axis;
+  // verify_upright
+  maxTilt?: number;
+  // scene roots for scene-keyword verifiers
+  sceneRoots?: SceneNode[];
+}
+
+/** B3D v4 concrete linked owner target captured in Phase 1. */
+export interface LinkTarget {
+  /** concrete target owning node (for DAG ordering + linked-pair recording); null for `at`. */
+  owner: SceneNode | null;
+  /** concrete anchor-owning node; null for `at`. */
+  anchorNode: SceneNode | null;
+  /** anchor name on `anchorNode`; '' = implicit origin. */
+  anchor: string;
+  /** literal world point for `at:x,y,z`. */
+  point?: THREE.Vector3;
+}
+
+/** B3D v4 active-assembly constraint captured in Phase 1, applied in Phase 2. */
+export interface LinkRecord {
+  kind: 'link' | 'link_span';
+  line: number;
+  col: number;
+  // link
+  source?: SceneNode;            // outermost named owner to transform
+  sourceAnchorNode?: SceneNode;  // node carrying the source anchor
+  sourceAnchor?: string;         // '' = implicit origin
+  target?: LinkTarget;
+  align?: LinkAlign;
+  // link_span
+  bar?: SceneNode;
+  a?: LinkTarget;
+  b?: LinkTarget;
+  axis?: Axis;
 }
 
 interface StructDef { name: string; params: StructParam[]; body: Statement[]; line: number; col: number; }
@@ -185,6 +236,13 @@ export class Interpreter {
   /** non-destructive contract results (also returned). */
   readonly contracts: ContractResult[] = [];
 
+  // ---------------- B3D v4 4-phase pipeline ----------------
+  /** Phase-1 captured active-assembly constraints. */
+  readonly links: LinkRecord[] = [];
+  /** Phase-2 derived mesh-level adjacency (owner meshes connected by link/link_span). */
+  readonly linkedPairs: Array<[SceneNode, SceneNode]> = [];
+  private linksApplied = false;
+
   run(program: Statement[]): SceneNode[] {
     // hoist struct definitions (no nodes emitted); duplicate -> DslError
     this.structs.clear();
@@ -200,6 +258,9 @@ export class Interpreter {
     this.callDepth = 0;
     this.pending.length = 0;
     this.contracts.length = 0;
+    this.links.length = 0;
+    this.linkedPairs.length = 0;
+    this.linksApplied = false;
 
     const rootVars = new Map<string, number>();
     const fnEnv: FnEnv = { fns: this.fns, moduleLets: rootVars };
@@ -209,14 +270,229 @@ export class Interpreter {
     return roots;
   }
 
-  /** Two-phase verifier eval: run after full tree + parent links settle. */
+  /** B3D v4 Phase 2 -> Phase 3: apply DAG assembly links, then evaluate contracts on settled world matrices. */
   finishContracts(roots: SceneNode[]): ContractResult[] {
     setParents(roots, undefined);
+    this.applyLinks(roots);              // Phase 2
     const out: ContractResult[] = [];
-    for (const p of this.pending) out.push(this.evalPending(p));
+    for (const p of this.pending) out.push(this.evalPending(p, roots));  // Phase 3
     this.contracts.length = 0;
     this.contracts.push(...out);
     return out;
+  }
+
+  // ===================== B3D v4 Phase 2: DAG assembly solver =====================
+
+  /** Apply all captured `link`/`link_span` in topological order. Idempotent. */
+  applyLinks(roots: SceneNode[]): void {
+    if (this.linksApplied) return;
+    this.linksApplied = true;
+    setParents(roots, undefined);
+    const records = this.links;
+    if (records.length === 0) return;
+
+    const ownerOf = (rec: LinkRecord): SceneNode => (rec.kind === 'link' ? rec.source! : rec.bar!);
+
+    // ---- over-constraint: same owner transformed by >1 link, or link+link_span ----
+    const counts = new Map<SceneNode, number>();
+    for (const rec of records) {
+      const owner = ownerOf(rec);
+      if (counts.has(owner)) {
+        throw new DslError(
+          `over-constraint: node '${owner.name ?? owner.kind}' is targeted by multiple link/link_span constraints; a rigid owner may have at most one assembly constraint`,
+          rec.line, rec.col, 'semantic',
+        );
+      }
+      counts.set(owner, 1);
+    }
+
+    // ---- build directed graph: a -> b means `a` settles before `b` ----
+    const adjacency = new Map<SceneNode, Set<SceneNode>>();   // a -> b
+    const indegree = new Map<SceneNode, number>();
+    const involved = new Set<SceneNode>();
+    const addNode = (n: SceneNode): void => { if (!adjacency.has(n)) adjacency.set(n, new Set()); if (!indegree.has(n)) indegree.set(n, 0); involved.add(n); };
+    const addEdge = (a: SceneNode, b: SceneNode, line: number, col: number): void => {
+      addNode(a); addNode(b);
+      if (a === b) throw new DslError(`cycle in assembly graph: node '${a.name ?? a.kind}' depends on itself (A -> A)`, line, col, 'semantic');
+      const set = adjacency.get(a)!;
+      if (!set.has(b)) { set.add(b); indegree.set(b, (indegree.get(b) ?? 0) + 1); }
+    };
+
+    for (const rec of records) {
+      const owner = ownerOf(rec); addNode(owner);
+      if (rec.kind === 'link') {
+        const t = rec.target!;
+        if (t.owner) addEdge(t.owner, owner, rec.line, rec.col);     // targetOwner -> sourceOwner
+      } else {
+        if (rec.a!.owner) addEdge(rec.a!.owner, owner, rec.line, rec.col);   // ownerA -> barNode
+        if (rec.b!.owner) addEdge(rec.b!.owner, owner, rec.line, rec.col);   // ownerB -> barNode
+      }
+    }
+
+    // ---- Kahn topological sort ----
+    const order: SceneNode[] = [];
+    const ready: SceneNode[] = [];
+    for (const n of involved) if ((indegree.get(n) ?? 0) === 0) ready.push(n);
+    while (ready.length) {
+      const n = ready.shift()!;
+      order.push(n);
+      for (const m of adjacency.get(n) ?? []) {
+        indegree.set(m, (indegree.get(m) ?? 0) - 1);
+        if ((indegree.get(m) ?? 0) === 0) ready.push(m);
+      }
+    }
+    if (order.length < involved.size) {
+      // cycle: find a record touching a still-cycled node for line/col
+      const cycled = new Set<SceneNode>();
+      for (const n of involved) if (!order.includes(n)) cycled.add(n);
+      let line = records[records.length - 1]!.line; let col = records[records.length - 1]!.col;
+      for (const rec of records) { if (cycled.has(ownerOf(rec))) { line = rec.line; col = rec.col; break; } }
+      const names = [...cycled].map((n) => n.name ?? n.kind).join(', ');
+      throw new DslError(`cycle in assembly graph (A -> B -> A): ${names}`, line, col, 'semantic');
+    }
+
+    // ---- apply in topological order ----
+    const rank = new Map<SceneNode, number>(); order.forEach((n, i) => rank.set(n, i));
+    const sorted = records.slice().sort((a, b) => (rank.get(ownerOf(a)) ?? 0) - (rank.get(ownerOf(b)) ?? 0));
+    for (const rec of sorted) {
+      if (rec.kind === 'link') this.applyLink(rec);
+      else this.applyLinkSpan(rec);
+    }
+  }
+
+  private applyLink(rec: LinkRecord): void {
+    const owner = rec.source!;
+    const anchorNode = rec.sourceAnchorNode!;
+    const anchorName = rec.sourceAnchor ?? '';
+    const align = rec.align ?? 'none';
+
+    const Ps = anchorWorld(anchorNode, anchorName);            // source anchor world pos (recompute)
+    const Ds = anchorWorldDir(anchorNode, anchorName);         // source anchor world dir
+    const Us = anchorWorldUp(anchorNode, anchorName);          // source anchor world up
+
+    const tgt = targetFrameWorld(rec.target!);                 // target anchor world frame (after upstream settled)
+    const Pt = tgt.p; const Dt = tgt.dir; const Ut = tgt.up;
+
+    if (align === 'none') {
+      applyWorldTransform(owner, new THREE.Matrix4().makeTranslation(Pt.x - Ps.x, Pt.y - Ps.y, Pt.z - Ps.z));
+    } else {
+      const dstDir = align === 'opposite' ? Dt.clone().negate() : Dt.clone();
+      const q1 = new THREE.Quaternion().setFromUnitVectors(Ds, dstDir);
+      let Q = q1.clone();
+      // twist alignment of up (projected perpendicular to dstDir)
+      const upS = projectPerp(Us.clone().applyQuaternion(q1), dstDir);
+      const upT = projectPerp(Ut, dstDir);
+      if (upS.length() > 1e-9 && upT.length() > 1e-9) {
+        upS.normalize(); upT.normalize();
+        const angle = Math.atan2(dstDir.dot(upS.clone().cross(upT)), upS.dot(upT));
+        Q = new THREE.Quaternion().setFromAxisAngle(dstDir, angle).multiply(q1);
+      }
+      // rotate owner around source anchor point, then translate so source anchor -> target
+      const R = new THREE.Matrix4().makeRotationFromQuaternion(Q);
+      const W = new THREE.Matrix4().makeTranslation(Ps.x, Ps.y, Ps.z)
+        .multiply(R)
+        .multiply(new THREE.Matrix4().makeTranslation(-Ps.x, -Ps.y, -Ps.z));
+      applyWorldTransform(owner, W);
+      const Ps2 = anchorWorld(anchorNode, anchorName);
+      applyWorldTransform(owner, new THREE.Matrix4().makeTranslation(Pt.x - Ps2.x, Pt.y - Ps2.y, Pt.z - Ps2.z));
+    }
+    // record mesh-level adjacency for verify_connected
+    this.recordLinked(rec.target?.owner ?? null, owner);
+  }
+
+  private applyLinkSpan(rec: LinkRecord): void {
+    const bar = rec.bar!;
+    const A = targetPointWorld(rec.a!); const B = targetPointWorld(rec.b!);
+    const len = A.distanceTo(B);
+    if (!(len > 1e-6)) throw new DslError(`link_span zero-length span (||B - A|| < 1e-6; got ${len})`, rec.line, rec.col, 'semantic');
+    const d = B.clone().sub(A).multiplyScalar(1 / len);
+    const mid = A.clone().add(B).multiplyScalar(0.5);
+    const axis = rec.axis ?? 'y';
+    const axisIdx = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
+    const axisVec = axisIdx === 0 ? new THREE.Vector3(1, 0, 0) : axisIdx === 1 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+
+    // current bar local + world
+    const localBBox = localBBoxOf(bar);
+    const localCenter = localBBox ? localBBox.min.clone().add(localBBox.max).multiplyScalar(0.5) : new THREE.Vector3();
+    const localExtentAxis = localBBox ? Math.max(0, localBBox.max.getComponent(axisIdx) - localBBox.min.getComponent(axisIdx)) : 0;
+
+    const barWorld = worldMatrix(bar);
+    const p0 = new THREE.Vector3(); const R0 = new THREE.Quaternion(); const s0 = new THREE.Vector3();
+    barWorld.decompose(p0, R0, s0);
+    // strip scale for clean rotation baseline
+    const R0clean = new THREE.Quaternion().setFromEuler(new THREE.Euler().setFromRotationMatrix(new THREE.Matrix4().makeRotationFromQuaternion(R0)));
+    void R0clean;
+
+    const currentWorldAxis = axisVec.clone().applyQuaternion(R0);
+    const qAdd = new THREE.Quaternion().setFromUnitVectors(currentWorldAxis.clone().normalize(), d);
+    const Rprime = qAdd.multiply(R0).normalize();
+
+    // scales: axial -> len (world extent == len); other components keep current local scale
+    const sPrime = s0.clone();
+    sPrime.setComponent(axisIdx, localExtentAxis > 1e-9 ? len / localExtentAxis : len);
+
+    // pos = mid - R' * (s' * localCenter)   [requirement fix #3: non-centered local bbox]
+    const scaledCenter = localCenter.clone(); scaledCenter.setComponent(0, scaledCenter.x * sPrime.x); scaledCenter.setComponent(1, scaledCenter.y * sPrime.y); scaledCenter.setComponent(2, scaledCenter.z * sPrime.z);
+    const rotatedScaledCenter = scaledCenter.clone().applyQuaternion(Rprime);
+    const worldPos = mid.clone().sub(rotatedScaledCenter);
+
+    // build world matrix; convert into bar-local (parent space)
+    const Mworld = new THREE.Matrix4().compose(worldPos, Rprime, sPrime);
+    const pw = bar.parent ? worldMatrix(bar.parent) : new THREE.Matrix4();
+    const Mlocal = pw.clone().invert().multiply(Mworld);
+    bar.matrix.copy(Mlocal);
+
+    // adjacency for verify_connected
+    this.recordLinked(rec.a!.owner, bar);
+    this.recordLinked(rec.b!.owner, bar);
+  }
+
+  private recordLinked(aOwner: SceneNode | null, bOwner: SceneNode): void {
+    const aMeshes = aOwner ? collectMeshes(aOwner) : [];
+    const bMeshes = collectMeshes(bOwner);
+    for (const x of aMeshes) for (const y of bMeshes) { if (x !== y) this.linkedPairs.push([x, y]); }
+  }
+
+  // ---- Phase-1 link ref resolution ----
+  private resolveLinkSource(ref: VerifyRef, scope: Scope, line: number): { source: SceneNode; sourceAnchorNode: SceneNode; sourceAnchor: string } {
+    if (ref.kind === 'at') throw new DslError(`link source must be a named node or node.anchor, not 'at:x,y,z'`, ref.line, ref.col, 'semantic');
+    if (ref.kind === 'scene') throw new DslError(`link source cannot be 'scene'`, ref.line, ref.col, 'semantic');
+    const path = ref.path;
+    const owner = findNode(scope, path[0]!);
+    if (!owner) throw new DslError(`link source references unknown node '${path[0]}'`, ref.line, ref.col, 'semantic');
+    const chain = resolveChain(path, scope, line);
+    let anchorNode = owner; let anchorName = '';
+    if (chain.type === 'anchor') { anchorNode = chain.node; anchorName = chain.anchor; }
+    else if (chain.type === 'node') { anchorNode = chain.node; anchorName = ''; }
+    else if (chain.type === 'missing') throw new DslError(`link source references unknown '${path.join('.')}'`, ref.line, ref.col, 'semantic');
+    else throw new DslError(`link source references unknown node '${path[0]}'`, ref.line, ref.col, 'semantic');
+    return { source: owner, sourceAnchorNode: anchorNode, sourceAnchor: anchorName };
+  }
+
+  private resolveLinkTarget(ref: VerifyRef, scope: Scope, line: number): LinkTarget {
+    if (ref.kind === 'at') {
+      const x = this.ef(ref.x, scope, line); const y = this.ef(ref.y, scope, line); const z = this.ef(ref.z, scope, line);
+      return { owner: null, anchorNode: null, anchor: '', point: new THREE.Vector3(x, y, z) };
+    }
+    if (ref.kind === 'scene') throw new DslError(`link target cannot be 'scene'`, ref.line, ref.col, 'semantic');
+    const path = ref.path;
+    const owner = findNode(scope, path[0]!) ?? null;
+    const chain = resolveChain(path, scope, line);
+    let anchorNode: SceneNode | null = owner; let anchorName = '';
+    if (chain.type === 'anchor') { anchorNode = chain.node; anchorName = chain.anchor; }
+    else if (chain.type === 'node') { anchorNode = chain.node; anchorName = ''; }
+    else if (chain.type === 'missing') throw new DslError(`link target references unknown '${path.join('.')}'`, ref.line, ref.col, 'semantic');
+    const orderingOwner = owner ?? anchorNode;
+    return { owner: orderingOwner, anchorNode, anchor: anchorName };
+  }
+
+  private resolveLinkBar(ref: VerifyRef, scope: Scope, line: number): SceneNode {
+    if (ref.kind === 'at') throw new DslError(`link_span bar must be a named node`, ref.line, ref.col, 'semantic');
+    if (ref.kind === 'scene') throw new DslError(`link_span bar cannot be 'scene'`, ref.line, ref.col, 'semantic');
+    const chain = resolveChain(ref.path, scope, line);
+    const node = chain.type === 'anchor' || chain.type === 'node' ? chain.node : (findNode(scope, ref.path[0]!) ?? null);
+    if (!node) throw new DslError(`link_span references unknown bar node '${ref.path[0]}'`, ref.line, ref.col, 'semantic');
+    return node;
   }
 
   private makeScope(parent: Scope | undefined, material: string, fnEnv: FnEnv): Scope {
@@ -274,6 +550,7 @@ export class Interpreter {
           material: this.materialFor(scope.material, [], scope, st.line),
           children: [],
           anchors: new Map(),
+          anchorOrient: new Map(),
           ...(st.name === undefined ? {} : { name: st.name }),
         };
         if (st.name !== undefined) registerNode(scope, st.name, group);
@@ -341,16 +618,25 @@ export class Interpreter {
         this.addMesh('tube', geometry, st.params, scope, output, st.line);
         return;
       }
-      // ---------------- B3D v3 anchor ----------------
+      // ---------------- B3D v3 anchor + B3D v4 oriented anchors ----------------
       case 'anchor': {
         this.requireTargets(scope, 'anchor', st.line);
         const p = vec3(st.at, scope, st.line);
-        for (const n of scope.current) { n.anchors.set(st.name, p.clone()); registerNodeAnchor(scope, n); }
+        const dir = st.dir ? vec3(st.dir, scope, st.line) : new THREE.Vector3(0, 1, 0);
+        const up = st.up ? vec3(st.up, scope, st.line) : new THREE.Vector3(0, 0, 1);
+        if (!(dir.lengthSq() > 1e-18)) throw new DslError(`anchor '${st.name}' has zero-length dir (need nonzero direction)`, st.line, 1, 'semantic');
+        if (!(up.lengthSq() > 1e-18)) throw new DslError(`anchor '${st.name}' has zero-length up (need nonzero direction)`, st.line, 1, 'semantic');
+        for (const n of scope.current) {
+          n.anchors.set(st.name, p.clone());
+          n.anchorOrient.set(st.name, { dir: dir.clone(), up: up.clone() });
+          registerNodeAnchor(scope, n);
+        }
         return;
       }
       // ---------------- B3D v3 verifiers (two-phase, non-destructive) ----------------
       case 'assert': {
-        this.pending.push({ kind: 'assert', line: st.line, col: st.col, assertExpr: st.expr, assertVars: new Map(scope.vars), assertFnEnv: scope.fnEnv });
+        const expr = rewriteNodeProps(st.expr, scope, st.line);
+        this.pending.push({ kind: 'assert', line: st.line, col: st.col, assertExpr: expr, assertVars: new Map(scope.vars), assertFnEnv: scope.fnEnv });
         return;
       }
       case 'verify_touch': {
@@ -371,6 +657,55 @@ export class Interpreter {
       case 'verify_apart': {
         const min = this.ef(st.min, scope, st.line);
         this.pending.push({ kind: 'verify_apart', line: st.line, col: st.col, a: this.resolveRef(st.a, scope, st.line), b: this.resolveRef(st.b, scope, st.line), min });
+        return;
+      }
+      // ---------------- B3D v4 active kinematic assembly (captured Phase 1, applied Phase 2) ----------------
+      case 'link': {
+        const source = this.resolveLinkSource(st.source, scope, st.line);
+        const target = this.resolveLinkTarget(st.target, scope, st.line);
+        this.links.push({ kind: 'link', line: st.line, col: st.col, ...source, target, align: st.align });
+        return;
+      }
+      case 'link_span': {
+        const bar = this.resolveLinkBar(st.bar, scope, st.line);
+        const a = this.resolveLinkTarget(st.a, scope, st.line);
+        const b = this.resolveLinkTarget(st.b, scope, st.line);
+        this.links.push({ kind: 'link_span', line: st.line, col: st.col, bar, a, b, axis: st.axis });
+        return;
+      }
+      // ---------------- B3D v4 coherence verifiers (Phase 3 on settled world matrices) ----------------
+      case 'verify_manifold': {
+        this.pending.push({ kind: 'verify_manifold', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line) });
+        return;
+      }
+      case 'verify_connected': {
+        const tol = this.ef(st.tol, scope, st.line);
+        this.pending.push({ kind: 'verify_connected', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line), tol });
+        return;
+      }
+      case 'verify_mesh_apart': {
+        const min = this.ef(st.min, scope, st.line);
+        this.pending.push({ kind: 'verify_mesh_apart', line: st.line, col: st.col, a: this.resolveRef(st.a, scope, st.line), b: this.resolveRef(st.b, scope, st.line), min });
+        return;
+      }
+      case 'verify_inside': {
+        const margin = this.ef(st.margin, scope, st.line);
+        this.pending.push({ kind: 'verify_inside', line: st.line, col: st.col, inner: this.resolveRef(st.inner, scope, st.line), outer: this.resolveRef(st.outer, scope, st.line), margin });
+        return;
+      }
+      case 'verify_symmetric': {
+        const tol = this.ef(st.tol, scope, st.line);
+        this.pending.push({ kind: 'verify_symmetric', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line), axis: st.axis, tol });
+        return;
+      }
+      case 'verify_upright': {
+        const maxTilt = this.ef(st.maxTilt, scope, st.line);
+        this.pending.push({ kind: 'verify_upright', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line), maxTilt });
+        return;
+      }
+      case 'verify_no_duplicates': {
+        const tol = this.ef(st.tol, scope, st.line);
+        this.pending.push({ kind: 'verify_no_duplicates', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line), tol });
         return;
       }
       // ---- transforms & organization ----
@@ -477,6 +812,7 @@ export class Interpreter {
       material: this.materialFor(scope.material, [], scope, line),
       children: [],
       anchors: new Map(),
+      anchorOrient: new Map(),
       name: st.instanceName ?? st.name,
     };
     registerNode(scope, group.name!, group);
@@ -512,6 +848,7 @@ export class Interpreter {
       matrix: new THREE.Matrix4(),
       material: this.materialFor(scope.material, params, scope, line),
       anchors: new Map(),
+      anchorOrient: new Map(),
       ...(name === undefined ? {} : { name }),
     };
     void prim;
@@ -659,9 +996,10 @@ export class Interpreter {
       const M = n.matrix.clone();
       const cloneMatrix = F.clone().multiply(M).multiply(F); // F * M * F  (det +1)
       const clone = cloneNode(n, cloneMatrix);
-      // mirror anchors on clone (local-space reflection)
+      // mirror anchors on clone (local-space reflection) + oriented dir/up
       if (clone.kind === 'mesh' || clone.kind === 'group') {
         for (const [k, v] of clone.anchors) clone.anchors.set(k, mirrorVec(v.clone(), axisIdx));
+        for (const [k, o] of clone.anchorOrient) clone.anchorOrient.set(k, { dir: mirrorVec(o.dir.clone(), axisIdx), up: mirrorVec(o.up.clone(), axisIdx) });
       }
       if (n.kind === 'mesh' && clone.kind === 'mesh') { clone.geometry.dispose(); clone.geometry = mirrorGeometry(n.geometry, axisIdx); }
       // mirror on mesh re-derives geometry; tris unchanged count, node count same
@@ -723,21 +1061,28 @@ export class Interpreter {
       const x = this.ef(ref.x, scope, line); const y = this.ef(ref.y, scope, line); const z = this.ef(ref.z, scope, line);
       return { type: 'point', point: new THREE.Vector3(x, y, z) };
     }
+    if (ref.kind !== 'node') return { type: 'scene' };
     return resolveChain(ref.path, scope, ref.line);
   }
 
-  private evalPending(p: PendingContract): ContractResult {
+  private evalPending(p: PendingContract, roots: SceneNode[]): ContractResult {
     const { kind, line, col } = p;
     if (kind === 'assert') {
       let passed = false; let message = '';
       try {
-        const v = evalExpr(p.assertExpr!, p.assertVars!, p.assertFnEnv);
+        const env: FnEnv = { ...(p.assertFnEnv ?? {}), resolveNodeProp: (node, prop) => readNodeProp(node as SceneNode, prop) };
+        const v = evalExpr(p.assertExpr!, p.assertVars!, env);
         passed = v !== 0;
         message = passed ? `assert passed (value ${fmtN(v)})` : `assert failed (value ${fmtN(v)}; truthiness requires nonzero)`;
       } catch (e) {
         passed = false; message = `assert threw: ${(e as Error).message}`;
       }
       return { passed, kind, line, col, message };
+    }
+    // ===================== B3D v4 coherence verifiers (final settled world matrices) =====================
+    if (kind === 'verify_manifold' || kind === 'verify_connected' || kind === 'verify_mesh_apart' ||
+        kind === 'verify_inside' || kind === 'verify_symmetric' || kind === 'verify_upright' || kind === 'verify_no_duplicates') {
+      return this.evalV4Contract(p, roots);
     }
     // verify_* need world-space; nodes + parents are settled
     const measured = (r: ResolvedRef | undefined): string => describeRef(r);
@@ -773,6 +1118,98 @@ export class Interpreter {
         }
         default:
           return { passed: false, kind, line, col, message: `unknown contract kind '${kind}'` };
+      }
+    } catch (e) {
+      return { passed: false, kind, line, col, message: `${kind} could not be evaluated: ${(e as Error).message}` };
+    }
+  }
+
+  // ===================== B3D v4 coherence verifier evaluation =====================
+  private evalV4Contract(p: PendingContract, roots: SceneNode[]): ContractResult {
+    const { kind, line, col } = p;
+    const measured = (r: ResolvedRef | undefined): string => describeRef(r);
+    try {
+      switch (kind) {
+        case 'verify_manifold': {
+          const meshes = meshesOf(p.node, roots);
+          if (meshes.length === 0) return fail(kind, line, col, `verify_manifold ${measured(p.node)}: no meshes`);
+          const problems: string[] = [];
+          for (const m of meshes) {
+            const rep = manifoldReport(m, worldMatrix(m));
+            if (!rep.ok) problems.push(`${m.name ?? m.kind}: ${rep.issues.join('; ')}`);
+          }
+          const passed = problems.length === 0;
+          return { passed, kind, line, col, message: `verify_manifold ${measured(p.node)}: ${passed ? 'watertight, no NaN/degenerate, V>0' : problems.join(' | ')} ${passed ? 'passed' : 'FAILED'}` };
+        }
+        case 'verify_connected': {
+          const meshes = meshesOf(p.node, roots);
+          const tol = p.tol ?? 0.03;
+          const { reached, floating } = connectivityCheck(meshes, tol, this.linkedPairs);
+          const passed = floating.length === 0;
+          return { passed, kind, line, col, message: `verify_connected ${measured(p.node)}: tol=${fmtN(tol)} reached=${reached}/${meshes.length} ${passed ? 'passed' : `FAILED (floating: ${floating.join(', ')})`}` };
+        }
+        case 'verify_mesh_apart': {
+          const A = meshTrisOf(p.a, roots); const B = meshTrisOf(p.b, roots); const min = p.min ?? 0;
+          if (A.length === 0 || B.length === 0) return fail(kind, line, col, `verify_mesh_apart ${measured(p.a)} <-> ${measured(p.b)}: empty mesh`);
+          const res = meshApart(A, B); const passed = !res.intersects && res.distance >= min - 1e-9;
+          return { passed, kind, line, col, message: `verify_mesh_apart ${measured(p.a)} <-> ${measured(p.b)}: dist=${fmtN(res.distance)} intersects=${res.intersects} min=${fmtN(min)} ${passed ? 'passed' : 'FAILED'}` };
+        }
+        case 'verify_inside': {
+          const outer = meshTrisOf(p.outer, roots); const margin = p.margin ?? 0.01;
+          // outer must be closed/manifold
+          const outerMeshes = meshesOf(p.outer, roots);
+          for (const m of outerMeshes) { const rep = manifoldReport(m, worldMatrix(m)); if (!rep.ok) return fail(kind, line, col, `verify_inside outer ${measured(p.outer)} is not closed/manifold (${rep.issues.join('; ')})`); }
+          if (outer.length === 0) return fail(kind, line, col, `verify_inside outer ${measured(p.outer)}: no mesh`);
+          const outerBVH = buildTriangleBVH(outer); // built once; reused for every inner vertex
+          const innerMeshes = meshesOf(p.inner, roots);
+          const problems: string[] = [];
+          for (const im of innerMeshes) {
+            const triSet = meshWorldTriangles(im, worldMatrix(im));
+            // gather inner vertices; `break` exits only the [a,b,c] loop, as before
+            for (const t of triSet) for (const v of [t.a, t.b, t.c]) {
+              if (!pointInsideMeshBvh(v, outerBVH)) { problems.push(`${im.name ?? 'inner'} vertex not strictly inside`); break; }
+              const d = pointToMeshDistBvh(v, outerBVH); if (d < margin - 1e-9) { problems.push(`${im.name ?? 'inner'} vertex margin ${fmtN(d)} < ${fmtN(margin)}`); break; }
+            }
+          }
+          const passed = problems.length === 0;
+          return { passed, kind, line, col, message: `verify_inside ${measured(p.inner)} in ${measured(p.outer)}: margin=${fmtN(margin)} ${passed ? 'passed' : `FAILED (${[...new Set(problems)].slice(0, 4).join('; ')})`}` };
+        }
+        case 'verify_symmetric': {
+          const meshes = meshesOf(p.node, roots); const tol = p.tol ?? 0.01; const axis = p.axis ?? 'x';
+          const pts: THREE.Vector3[] = [];
+          for (const m of meshes) for (const t of meshWorldTriangles(m, worldMatrix(m))) { pts.push(t.a, t.b, t.c); }
+          // symmetry plane `axis=0` in node local -> world; `scene` -> world axis=0
+          let planePoint = new THREE.Vector3(0, 0, 0); let planeNormal = axisVec3(axis);
+          if (p.node && p.node.type !== 'scene') {
+            const node = nodeOf(p.node, roots);
+            if (node) { const wm = worldMatrix(node); planePoint = new THREE.Vector3().applyMatrix4(wm); planeNormal = transformDirUpper3(wm, axisVec3(axis)); }
+          }
+          const passed = pts.length > 0 && symmetricCheck(pts, planePoint, planeNormal, tol);
+          return { passed, kind, line, col, message: `verify_symmetric ${measured(p.node)} axis:${axis} tol=${fmtN(tol)} ${passed ? 'passed' : 'FAILED'}` };
+        }
+        case 'verify_upright': {
+          const node = nodeOf(p.node, roots); const maxTilt = p.maxTilt ?? 1.0;
+          if (!node) return fail(kind, line, col, `verify_upright ${measured(p.node)}: unknown node`);
+          const up = transformDirUpper3(worldMatrix(node), new THREE.Vector3(0, 1, 0));
+          const tilt = Math.acos(Math.max(-1, Math.min(1, up.dot(new THREE.Vector3(0, 1, 0))))) * 180 / Math.PI;
+          const passed = tilt <= maxTilt + 1e-9;
+          return { passed, kind, line, col, message: `verify_upright ${measured(p.node)}: tilt=${fmtN(tilt)}deg maxTilt=${fmtN(maxTilt)} ${passed ? 'passed' : 'FAILED'}` };
+        }
+        case 'verify_no_duplicates': {
+          const meshes = meshesOf(p.node, roots); const tol = p.tol ?? 0.01;
+          const sigs = meshes.filter((m) => m.kind === 'mesh').map((m) => ({ name: m.name ?? m.kind, sig: meshSignature(meshWorldTriangles(m, worldMatrix(m)), m.kind === 'mesh' ? triangleCount(m.geometry) : 0) })).filter((x) => x.sig);
+          const dups: string[] = [];
+          for (let i = 0; i < sigs.length; i++) for (let j = i + 1; j < sigs.length; j++) {
+            const a = sigs[i]!.sig!; const b = sigs[j]!.sig!;
+            if (a.tris === b.tris &&
+              a.center.distanceTo(b.center) <= tol + 1e-9 &&
+              a.size.distanceTo(b.size) <= tol + 1e-9) dups.push(`${sigs[i]!.name} ~ ${sigs[j]!.name}`);
+          }
+          const passed = dups.length === 0;
+          return { passed, kind, line, col, message: `verify_no_duplicates ${measured(p.node)}: tol=${fmtN(tol)} ${passed ? 'passed' : `FAILED (${dups.slice(0, 6).join(', ')})`}` };
+        }
+        default:
+          return fail(kind, line, col, `unknown contract kind '${kind}'`);
       }
     } catch (e) {
       return { passed: false, kind, line, col, message: `${kind} could not be evaluated: ${(e as Error).message}` };
@@ -1108,11 +1545,13 @@ function cloneNode(n: SceneNode, matrix: THREE.Matrix4): SceneNode {
   const material = { ...n.material };
   const anchors = new Map<string, THREE.Vector3>();
   for (const [k, v] of n.anchors) anchors.set(k, v.clone());
+  const anchorOrient = new Map<string, AnchorOrientation>();
+  for (const [k, v] of n.anchorOrient) anchorOrient.set(k, { dir: v.dir.clone(), up: v.up.clone() });
   if (n.kind === 'mesh') {
-    const clone: MeshNode = { kind: 'mesh', geometry: cloneGeometry(n.geometry), matrix, material, anchors, ...(n.name === undefined ? {} : { name: n.name }) };
+    const clone: MeshNode = { kind: 'mesh', geometry: cloneGeometry(n.geometry), matrix, material, anchors, anchorOrient, ...(n.name === undefined ? {} : { name: n.name }) };
     return clone;
   }
-  const clone: GroupNode = { kind: 'group', matrix, material, children: n.children.map((c) => cloneNode(c, c.matrix.clone())), anchors, ...(n.name === undefined ? {} : { name: n.name }) };
+  const clone: GroupNode = { kind: 'group', matrix, material, children: n.children.map((c) => cloneNode(c, c.matrix.clone())), anchors, anchorOrient, ...(n.name === undefined ? {} : { name: n.name }) };
   return clone;
 }
 
@@ -1247,16 +1686,51 @@ function accumulateBBox(node: SceneNode, nodeWorld: THREE.Matrix4, out: BBox): v
 function expandBox(acc: BBox, p: THREE.Vector3): void { acc.min.min(p); acc.max.max(p); }
 export function boxValid(b: BBox): boolean { return b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z; }
 
-/** World-space anchor point. */
+/** World-space anchor point. `anchor===''` -> node-local origin. */
 export function anchorWorld(node: SceneNode, anchor: string): THREE.Vector3 {
-  const local = node.anchors.get(anchor) ?? new THREE.Vector3(0, 0, 0);
+  const local = (anchor === '' ? undefined : node.anchors.get(anchor)) ?? new THREE.Vector3(0, 0, 0);
   return local.clone().applyMatrix4(worldMatrix(node));
 }
+
+/** B3D v4 transform a local direction by upper-3x3 (normal/rotation) of world matrix, normalized. */
+export function transformDirUpper3(m: THREE.Matrix4, v: THREE.Vector3): THREE.Vector3 {
+  const out = v.clone();
+  const e = m.elements;
+  // upper 3x3 (column-major in Matrix4)
+  const x = out.x; const y = out.y; const z = out.z;
+  out.x = e[0]! * x + e[4]! * y + e[8]! * z;
+  out.y = e[1]! * x + e[5]! * y + e[9]! * z;
+  out.z = e[2]! * x + e[6]! * y + e[10]! * z;
+  const len = out.length();
+  if (len > 1e-12) out.multiplyScalar(1 / len); else out.set(0, 1, 0);
+  return out;
+}
+
+/** B3D v4 world-space anchored `dir`. Default `0,1,0`. */
+export function anchorWorldDir(node: SceneNode, anchor: string): THREE.Vector3 {
+  const local = node.anchorOrient.get(anchor)?.dir ?? new THREE.Vector3(0, 1, 0);
+  return transformDirUpper3(worldMatrix(node), local);
+}
+
+/** B3D v4 world-space anchored `up`. Default `0,0,1`. */
+export function anchorWorldUp(node: SceneNode, anchor: string): THREE.Vector3 {
+  const local = node.anchorOrient.get(anchor)?.up ?? new THREE.Vector3(0, 0, 1);
+  return transformDirUpper3(worldMatrix(node), local);
+}
+
+/** B3D v4 oriented anchor frame. */
+export interface AnchorFrame { p: THREE.Vector3; dir: THREE.Vector3; up: THREE.Vector3; }
+
+export function anchorFrameWorld(node: SceneNode, anchor: string): AnchorFrame {
+  return { p: anchorWorld(node, anchor), dir: anchorWorldDir(node, anchor), up: anchorWorldUp(node, anchor) };
+}
+
 
 function refPoint(r: ResolvedRef | undefined): THREE.Vector3 {
   if (!r) throw new DslError(`missing reference`, 0, 1, 'semantic');
   if (r.type === 'point') return r.point.clone();
   if (r.type === 'missing') throw new DslError(`unknown node reference '${r.name}'`, 0, 1, 'semantic');
+  if (r.type === 'scene') throw new DslError(`'scene' reference has no single point`, 0, 1, 'semantic');
   if (r.type === 'anchor') return anchorWorld(r.node, r.anchor);
   // node center
   const bb = worldBBox(r.node);
@@ -1267,6 +1741,7 @@ function refPoint(r: ResolvedRef | undefined): THREE.Vector3 {
 function refBBox(r: ResolvedRef | undefined): BBox {
   if (!r) throw new DslError(`missing reference`, 0, 1, 'semantic');
   if (r.type === 'missing') throw new DslError(`unknown node reference '${r.name}'`, 0, 1, 'semantic');
+  if (r.type === 'scene') throw new DslError(`'scene' reference has no single bounding box`, 0, 1, 'semantic');
   if (r.type === 'point') return { min: r.point.clone(), max: r.point.clone() };
   if (r.type === 'anchor') { const p = anchorWorld(r.node, r.anchor); return { min: p.clone(), max: p.clone() }; }
   const bb = worldBBox(r.node);
@@ -1287,6 +1762,7 @@ function describeRef(r: ResolvedRef | undefined): string {
   if (!r) return '?';
   if (r.type === 'point') return `at(${fmtN(r.point.x)},${fmtN(r.point.y)},${fmtN(r.point.z)})`;
   if (r.type === 'missing') return `${r.name}?`;
+  if (r.type === 'scene') return 'scene';
   const nm = r.node.name ?? r.node.kind;
   return r.type === 'anchor' ? `${nm}.${r.anchor}` : nm;
 }
@@ -1392,3 +1868,189 @@ function buildExtrude(points: ExtrudePoint[], params: PrimitiveParams, flatKeywo
 
 // re-export for tests
 export { triangleCount };
+
+
+// ===================== B3D v4 helpers =====================
+
+function projectPerp(v: THREE.Vector3, axisUnit: THREE.Vector3): THREE.Vector3 {
+  return v.clone().sub(axisUnit.clone().multiplyScalar(v.dot(axisUnit)));
+}
+
+function axisVec3(axis: Axis): THREE.Vector3 {
+  return axis === 'x' ? new THREE.Vector3(1, 0, 0) : axis === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+}
+
+/** apply a world-space transform `W` to a node, converting into its local (parent) space. */
+function applyWorldTransform(owner: SceneNode, W: THREE.Matrix4): void {
+  const pw = owner.parent ? worldMatrix(owner.parent) : new THREE.Matrix4();
+  const oldWorld = worldMatrix(owner);
+  const newWorld = W.clone().multiply(oldWorld);
+  const inv = pw.clone().invert();
+  owner.matrix.copy(inv.multiply(newWorld));
+}
+
+function targetPointWorld(t: LinkTarget): THREE.Vector3 {
+  if (t.point) return t.point.clone();
+  if (t.anchorNode) return anchorWorld(t.anchorNode, t.anchor);
+  return new THREE.Vector3();
+}
+
+/** target anchor world frame; `at:` literal -> default orientation. */
+function targetFrameWorld(t: LinkTarget): AnchorFrame {
+  if (t.point) return { p: t.point.clone(), dir: new THREE.Vector3(0, 1, 0), up: new THREE.Vector3(0, 0, 1) };
+  if (t.anchorNode) return anchorFrameWorld(t.anchorNode, t.anchor);
+  return { p: new THREE.Vector3(), dir: new THREE.Vector3(0, 1, 0), up: new THREE.Vector3(0, 0, 1) };
+}
+
+/** local-space AABB of a node's own geometry (mesh geometry; group local children union). */
+function localBBoxOf(n: SceneNode): THREE.Box3 | null {
+  const box = new THREE.Box3();
+  let any = false;
+  const walk = (node: SceneNode, m: THREE.Matrix4): void => {
+    if (node.kind === 'mesh') {
+      const g = node.geometry; if (!g.boundingBox) g.computeBoundingBox();
+      if (g.boundingBox) { const bb = g.boundingBox.clone().applyMatrix4(m); box.union(bb); any = true; }
+    } else {
+      for (const c of node.children) walk(c, m.clone().multiply(c.matrix));
+    }
+  };
+  if (n.kind === 'mesh') {
+    const g = n.geometry; if (!g.boundingBox) g.computeBoundingBox();
+    if (g.boundingBox) { box.copy(g.boundingBox); any = true; }
+  } else {
+    for (const c of n.children) walk(c, c.matrix.clone());
+  }
+  return any ? box : null;
+}
+
+function fail(kind: ContractKind, line: number, col: number, message: string): ContractResult {
+  return { passed: false, kind, line, col, message: `${message} FAILED` };
+}
+
+// ---- mesh collection for verifiers ----
+
+function meshesOf(r: ResolvedRef | undefined, roots: SceneNode[]): SceneNode[] {
+  if (!r) return [];
+  if (r.type === 'scene') { const out: SceneNode[] = []; for (const root of roots) collectMeshes(root, out); return out; }
+  if (r.type === 'missing' || r.type === 'point') return [];
+  return collectMeshes(r.node);
+}
+
+function nodeOf(r: ResolvedRef | undefined, roots: SceneNode[]): SceneNode | null {
+  if (!r) return null;
+  if (r.type === 'scene') return null;
+  if (r.type === 'missing' || r.type === 'point') return null;
+  void roots; return r.node;
+}
+
+function meshTrisOf(r: ResolvedRef | undefined, roots: SceneNode[]): WorldTri[] {
+  const meshes = meshesOf(r, roots); const out: WorldTri[] = [];
+  for (const m of meshes) { for (const t of meshWorldTriangles(m, worldMatrix(m))) out.push(t); }
+  return out;
+}
+
+// ---- verify_connected BFS ----
+
+function connectivityCheck(meshes: SceneNode[], tol: number, linkedPairs: Array<[SceneNode, SceneNode]>): { reached: number; floating: string[] } {
+  const N = meshes.length; if (N === 0) return { reached: 0, floating: [] };
+  const idx = new Map<SceneNode, number>(); meshes.forEach((m, i) => idx.set(m, i));
+  // world triangles + AABB per mesh, extracted once outside any pair loop
+  const tris = meshes.map((m) => meshWorldTriangles(m, worldMatrix(m)));
+  const boxes = tris.map((t) => trisAABB(t));
+
+  // Union-Find over leaf meshes.
+  const parent = Array.from({ length: N }, (_, i) => i);
+  const rank = new Array<number>(N).fill(0);
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) { parent[r] = parent[parent[r]!]!; r = parent[r]!; }
+    return r;
+  };
+  const union = (a: number, b: number): void => {
+    let ra = find(a); let rb = find(b); if (ra === rb) return;
+    if (rank[ra]! < rank[rb]!) { const tmp = ra; ra = rb; rb = tmp; }
+    parent[rb] = ra;
+    if (rank[ra] === rank[rb]) rank[ra] = rank[ra]! + 1;
+  };
+
+  // linked pairs first (`link` / `link_span`)
+  for (const [a, b] of linkedPairs) {
+    const i = idx.get(a); const j = idx.get(b);
+    if (i !== undefined && j !== undefined && i !== j) union(i, j);
+  }
+
+  // physical touch within tol. AABB separation <= eps is equivalent to `aabbOverlap(..., eps)`.
+  // If separation > eps, no exact surface distance <= eps and no triangle intersection is possible.
+  const epsTol = tol + 1e-9;
+  for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++) {
+    if (find(i) === find(j)) continue;                       // already connected; skips most pairs
+    const bi = boxes[i]; const bj = boxes[j]; if (!bi || !bj) continue;
+    if (aabbSeparation(bi, bj) <= epsTol) union(i, j);
+  }
+
+  // roots: lowest world minY (same as previous BFS)
+  let lowest = Infinity; for (const b of boxes) if (b && b.min.y < lowest) lowest = b.min.y;
+  const roots: number[] = [];
+  for (let i = 0; i < N; i++) { const b = boxes[i]; if (b && b.min.y <= lowest + 1e-5) roots.push(i); }
+  if (roots.length === 0 && N > 0) roots.push(0);
+
+  const rootComponents = new Set<number>();
+  for (const r of roots) rootComponents.add(find(r));
+  let reached = 0;
+  const floating: string[] = [];
+  for (let i = 0; i < N; i++) {
+    if (rootComponents.has(find(i))) reached++;
+    else floating.push(meshes[i]!.name ?? meshes[i]!.kind);
+  }
+  return { reached, floating };
+}
+
+// ===================== B3D v4 node geometry properties (Phase-3 read-only) =====================
+
+export const NODE_PROP_LIST = ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ', 'width', 'height', 'depth', 'cx', 'cy', 'cz', 'tris'] as const;
+
+export function readNodeProp(node: SceneNode, prop: NodeProp): number {
+  if (prop === 'tris') { let t = 0; const w = (n: SceneNode): void => { if (n.kind === 'mesh') t += triangleCount(n.geometry); else n.children.forEach(w); }; w(node); return t; }
+  const bb = worldBBox(node);
+  if (!boxValid(bb)) throw new DslError(`node has no geometry for property '${prop}'`, 0, 1, 'semantic');
+  const { min, max } = bb;
+  switch (prop) {
+    case 'minX': return min.x; case 'maxX': return max.x;
+    case 'minY': return min.y; case 'maxY': return max.y;
+    case 'minZ': return min.z; case 'maxZ': return max.z;
+    case 'width': return max.x - min.x; case 'height': return max.y - min.y; case 'depth': return max.z - min.z;
+    case 'cx': return (min.x + max.x) / 2; case 'cy': return (min.y + max.y) / 2; case 'cz': return (min.z + max.z) / 2;
+    default: throw new DslError(`unknown node property '${prop}'`, 0, 1, 'semantic');
+  }
+}
+
+/** Phase-1 rewrite: capture concrete scene node onto every `nodeProp` inside an `assert`. */
+function rewriteNodeProps(e: Expr, scope: Scope, line: number): Expr {
+  switch (e.kind) {
+    case 'num': case 'var': return e;
+    case 'unary': return { kind: 'unary', op: e.op, arg: rewriteNodeProps(e.arg, scope, line) };
+    case 'bin': return { kind: 'bin', op: e.op, left: rewriteNodeProps(e.left, scope, line), right: rewriteNodeProps(e.right, scope, line) };
+    case 'call': return { kind: 'call', name: e.name, args: e.args.map((a) => rewriteNodeProps(a, scope, line)), line: e.line, ...(e.col !== undefined ? { col: e.col } : {}) };
+    case 'nodeProp': {
+      // resolve concrete node at call site (capture per for-iteration); unknown -> leave unresolved (contract fails, not throw)
+      const node = resolveNodePath(e.path, scope);
+      const base: { kind: 'nodeProp'; path: string[]; prop: NodeProp; line: number; col?: number; node?: unknown } =
+        { kind: 'nodeProp', path: e.path, prop: e.prop, line: e.line, ...(e.col !== undefined ? { col: e.col } : {}) };
+      if (node) base.node = node;
+      void line; return base;
+    }
+  }
+}
+
+function resolveNodePath(path: string[], scope: Scope): SceneNode | undefined {
+  if (path.length === 0) return undefined;
+  const head = findNode(scope, path[0]!); if (!head) return undefined;
+  if (path.length === 1) return head;
+  const chain = resolveChain(path, scope, 0);
+  if (chain.type === 'anchor' || chain.type === 'node') return chain.node;
+  // try descendant for `node.child.prop`
+  const childPath = path.slice(0, -1);   // last segment was the prop
+  const cp = resolveChain(childPath, scope, 0);
+  if (cp.type === 'anchor' || cp.type === 'node') return cp.node;
+  return undefined;
+}

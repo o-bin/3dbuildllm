@@ -59,11 +59,19 @@ function main(): void {
     }
   });
 
-  // ---- live update with debounce ~150ms ----
+  // ---- live update with debounce ~150ms + serialized rebuilds ----
   let timer: number | undefined;
+  let rebuildChain: Promise<void> = Promise.resolve();
+
+  function requestRebuild(): Promise<void> {
+    const run = rebuildChain.then(update, update); // never overlap rebuilds; later calls queue
+    rebuildChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   function schedule(): void {
     if (timer !== undefined) window.clearTimeout(timer);
-    timer = window.setTimeout(update, 150);
+    timer = window.setTimeout(() => { timer = undefined; void requestRebuild(); }, 150);
   }
 
   let lastValid = true;
@@ -131,38 +139,55 @@ function main(): void {
   exportBtn.addEventListener('click', () => { void viewport.exportGLB('model.glb'); });
   copyBtn.addEventListener('click', () => { void copyText(LLM_PROMPT, copyBtn); });
 
-  // ---- B3D v2 Live Sync (src/scene.b3d) ----
+  // ---- B3D v2 Live Sync (src/scene.b3d): chained setTimeout, no overlap ----
   const LIVE_URL = '/src/scene.b3d';
   const LIVE_POLL_MS = 500;
   let liveSync = false;
   let lastLiveText = '';
+  let liveSyncTimer: number | undefined;
+  let liveSyncBusy = false;
+
+  function clearLiveSyncTimer(): void {
+    if (liveSyncTimer !== undefined) { window.clearTimeout(liveSyncTimer); liveSyncTimer = undefined; }
+  }
+
+  function scheduleLiveSync(): void {
+    if (!liveSync) return;
+    clearLiveSyncTimer();
+    liveSyncTimer = window.setTimeout(() => { liveSyncTimer = undefined; void liveSyncTick(); }, LIVE_POLL_MS);
+  }
+
   liveSyncBtn.addEventListener('click', () => {
     liveSync = !liveSync;
     liveSyncBtn.classList.toggle('active', liveSync);
     liveSyncBtn.textContent = liveSync ? 'Live Sync: on' : 'Live Sync (src/scene.b3d)';
     if (liveSync) { lastLiveText = ''; void liveSyncTick(); } // re-sync immediately
+    else clearLiveSyncTimer();
   });
+
   async function liveSyncTick(): Promise<void> {
-    if (!liveSync) return;
+    if (!liveSync || liveSyncBusy) return;
+    liveSyncBusy = true;
     try {
       const res = await fetch(LIVE_URL, { cache: 'no-store' });
-      if (res.ok) {
-        const text = await res.text();
-        if (text !== lastLiveText) {           // re-parse only when text changes
-          lastLiveText = text;
-          code.value = text;
-          updateGutter();
-          schedule();
-        }
-      }
+      if (!res.ok) return;
+      const text = await res.text();
+      if (!liveSync || text === lastLiveText) return; // re-parse only when text changes
+      lastLiveText = text;
+      code.value = text;
+      updateGutter();
+      await requestRebuild();                        // previous fetch + rebuild finishes before next chained tick
     } catch { /* dev-server not serving file; ignore */ }
+    finally {
+      liveSyncBusy = false;
+      scheduleLiveSync();                            // chained setTimeout, never setInterval overlap
+    }
   }
-  window.setInterval(() => { if (liveSync) void liveSyncTick(); }, LIVE_POLL_MS);
 
   // ---- initial content ----
   code.value = PRESETS[0]!.code;
   updateGutter();
-  update();
+  void requestRebuild();
 }
 
 async function copyText(text: string, btn: HTMLButtonElement): Promise<void> {

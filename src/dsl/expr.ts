@@ -1,5 +1,6 @@
-import type { BinOp, Expr, FnDef, FnStmt, StructParam } from './ast';
+import type { BinOp, Expr, FnDef, FnStmt, NodeProp, StructParam } from './ast';
 import { DslError } from './errors';
+import { hash as noiseHash, noise1, noise3 as noise3d } from '../geometry/noise';
 
 /** Numeric constants available in expressions. */
 export const CONSTS: Readonly<Record<string, number>> = {
@@ -21,6 +22,25 @@ function need(cond: boolean, msg: string, line: number): void {
 }
 
 function smoothstep01(t: number): number { const c = t < 0 ? 0 : t > 1 ? 1 : t; return c * c * (3 - 2 * c); }
+
+// ---- B3D v4 helpers ----
+/** shortest-path angular difference in degrees -> [-180,180). */
+export function wrapDeg(deg: number): number {
+  const m = ((deg + 180) % 360 + 360) % 360;
+  return m - 180;
+}
+export function mixAngle(a: number, b: number, t: number): number {
+  return wrapDeg(a + wrapDeg(b - a) * t);
+}
+/** B3D v4 `yawTo(dx,dz)`: degrees; `rot 0,yaw,pitch` + `pitchTo` maps local +X onto normalize(dx,dy,dz). */
+export function yawToDeg(dx: number, dz: number): number {
+  return Math.atan2(-dz, dx) * RAD;
+}
+/** B3D v4 `pitchTo(dx,dy,dz)`: degrees; Three.js `XYZ` `rot 0,yaw,pitch`. */
+export function pitchToDeg(dx: number, dy: number, dz: number): number {
+  return Math.atan2(dy, Math.hypot(dx, dz)) * RAD;
+}
+const fractN = (x: number): number => x - Math.floor(x);
 
 /**
  * Closed allowlist of builtin math functions (no `eval`, no `Function`, no user-defined
@@ -70,6 +90,81 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   },
   rad: { minArity: 1, maxArity: 1, fn: (a) => a[0]! * DEG },
   deg: { minArity: 1, maxArity: 1, fn: (a) => a[0]! * RAD },
+
+  // ===================== B3D v4: extended parametric math (closed allowlist, pure, deterministic) =====================
+
+  // ---- parametric curves (scalar; apply per-component for vectors) ----
+  bezier2: { minArity: 4, maxArity: 4, fn: (a) => { const [p0, p1, p2, t] = [a[0]!, a[1]!, a[2]!, a[3]!]; const u = 1 - t; return u * u * p0 + 2 * u * t * p1 + t * t * p2; } },
+  bezier3: { minArity: 5, maxArity: 5, fn: (a) => { const [p0, p1, p2, p3, t] = [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!]; const u = 1 - t; return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3; } },
+  hermite: {
+    minArity: 5, maxArity: 5,
+    fn: (a) => {
+      const [p0, m0, p1, m1, t] = [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!];
+      const t2 = t * t; const t3 = t2 * t;
+      const h00 = 2 * t3 - 3 * t2 + 1; const h10 = t3 - 2 * t2 + t; const h01 = -2 * t3 + 3 * t2; const h11 = t3 - t2;
+      return h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1;
+    },
+  },
+  catmull: {
+    minArity: 5, maxArity: 5,
+    fn: (a) => {
+      const [p0, p1, p2, p3, t] = [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!];
+      const t2 = t * t; const t3 = t2 * t;
+      return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+    },
+  },
+
+  // ---- hyperbolic & exp / log ----
+  sinh: { minArity: 1, maxArity: 1, fn: (a) => Math.sinh(a[0]!) },
+  cosh: { minArity: 1, maxArity: 1, fn: (a) => Math.cosh(a[0]!) },
+  tanh: { minArity: 1, maxArity: 1, fn: (a) => Math.tanh(a[0]!) },
+  exp: { minArity: 1, maxArity: 1, fn: (a) => Math.exp(a[0]!) },
+  ln: { minArity: 1, maxArity: 1, fn: (a, line) => { need(a[0]! > 0, `ln domain x>0, got ${a[0]}`, line); return Math.log(a[0]!); } },
+  log10: { minArity: 1, maxArity: 1, fn: (a, line) => { need(a[0]! > 0, `log10 domain x>0, got ${a[0]}`, line); return Math.log10(a[0]!); } },
+  sign: { minArity: 1, maxArity: 1, fn: (a) => Math.sign(a[0]!) },
+  fract: { minArity: 1, maxArity: 1, fn: (a) => fractN(a[0]!) },
+
+  // ---- vector / orientation scalars ----
+  hypot2: { minArity: 2, maxArity: 2, fn: (a) => Math.hypot(a[0]!, a[1]!) },
+  hypot3: { minArity: 3, maxArity: 3, fn: (a) => Math.hypot(a[0]!, a[1]!, a[2]!) },
+  dist2: { minArity: 4, maxArity: 4, fn: (a) => Math.hypot(a[2]! - a[0]!, a[3]! - a[1]!) },
+  dist3: { minArity: 6, maxArity: 6, fn: (a) => Math.hypot(a[3]! - a[0]!, a[4]! - a[1]!, a[5]! - a[2]!) },
+  dot2: { minArity: 4, maxArity: 4, fn: (a) => a[0]! * a[2]! + a[1]! * a[3]! },
+  dot3: { minArity: 6, maxArity: 6, fn: (a) => a[0]! * a[3]! + a[1]! * a[4]! + a[2]! * a[5]! },
+  // B3D v4: degrees matching Three.js `XYZ` `rot 0, yaw, pitch`. +X forward combined identity.
+  yawTo: { minArity: 2, maxArity: 2, fn: (a) => yawToDeg(a[0]!, a[1]!) },
+  pitchTo: { minArity: 3, maxArity: 3, fn: (a) => pitchToDeg(a[0]!, a[1]!, a[2]!) },
+  mixAngle: { minArity: 3, maxArity: 3, fn: (a) => mixAngle(a[0]!, a[1]!, a[2]!) },
+  wrapDeg: { minArity: 1, maxArity: 1, fn: (a) => wrapDeg(a[0]!) },
+
+  // ---- easing & periodic waves ----
+  easeIn: { minArity: 1, maxArity: 1, fn: (a) => { const t = a[0]!; return t * t; } },
+  easeOut: { minArity: 1, maxArity: 1, fn: (a) => { const t = a[0]!; return 1 - (1 - t) * (1 - t); } },
+  easeInOut: { minArity: 1, maxArity: 1, fn: (a) => { const t = a[0]!; return t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) * (-2 * t + 2)) / 2; } },
+  remap: {
+    minArity: 5, maxArity: 5,
+    fn: (a, line) => {
+      const [x, in0, in1, out0, out1] = [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!];
+      need(in0 !== in1, `remap in0 == in1 (${in0})`, line);
+      return (x - in0) / (in1 - in0) * (out1 - out0) + out0;
+    },
+  },
+  tri: { minArity: 1, maxArity: 1, fn: (a) => 2 * Math.abs(fractN(a[0]! + 0.5) - 0.5) },
+  pingpong: {
+    minArity: 2, maxArity: 2,
+    fn: (a, line) => {
+      const [t, len] = [a[0]!, a[1]!];
+      need(len > 0, `pingpong len must be > 0, got ${len}`, line);
+      return len - Math.abs(fractN(t / (2 * len)) * 2 * len - len);
+    },
+  },
+  step: { minArity: 2, maxArity: 2, fn: (a) => (a[1]! >= a[0]! ? 1 : 0) }, // step(edge, x)
+  pulse: { minArity: 3, maxArity: 3, fn: (a) => (a[2]! >= a[0]! && a[2]! <= a[1]! ? 1 : 0) }, // pulse(a, b, x)
+
+  // ---- deterministic hash / noise (reuse integer hash; NO Math.random) ----
+  hash: { minArity: 2, maxArity: 2, fn: (a) => noiseHash(a[0]!, a[1]!) }, // hash(seed, idx) -> [0,1)
+  noise1: { minArity: 1, maxArity: 1, fn: (a) => noise1(a[0]!) },         // noise1(x) -> [-1,1]
+  noise3: { minArity: 3, maxArity: 3, fn: (a) => noise3d(a[0]!, a[1]!, a[2]!) }, // noise3(x,y,z) -> [-1,1]
 };
 
 /** Set of builtin names (used by the parser for call resolution + reserved call-position names). */
@@ -89,11 +184,16 @@ export const MAX_FN_DEPTH = 32;
  * It NEVER sees caller-local scope, is side-effect-free on the scene, mutates nothing,
  * and cannot call `struct`s. (Call-site argument expressions are evaluated in caller scope.)
  */
+/** B3D v4 resolver for `node.prop` inside Phase-3 `assert`. */
+export type NodePropResolver = (node: unknown, prop: NodeProp) => number;
+
 export interface FnEnv {
   /** hoisted user `fn` definitions. */
   fns?: ReadonlyMap<string, FnDef>;
   /** pure module-level `let` constants visible to `fn` bodies + defaults (root scope vars). */
   moduleLets?: ReadonlyMap<string, number>;
+  /** B3D v4 `node.prop` resolver; provided only in Phase-3 contract evaluation. */
+  resolveNodeProp?: NodePropResolver;
 }
 
 const EMPTY_MAP: ReadonlyMap<string, number> = new Map();
@@ -146,6 +246,21 @@ export function evalExpr(e: Expr, vars: ReadonlyMap<string, number>, env?: FnEnv
       const def = env?.fns?.get(e.name);
       if (def) return callFn(def, e.args, vars, env ?? {}, e.line, e.col ?? 1, depth);
       throw new DslError(`unknown function '${e.name}'`, e.line, e.col ?? 1, 'semantic');
+    }
+    case 'nodeProp': {
+      // B3D v4: read-only world-space node geometry; ONLY valid in Phase-3 `assert`.
+      const target = e.node;
+      if (target === undefined || target === null) {
+        throw new DslError(
+          `node geometry property '${e.prop}' is only available inside a Phase-3 \`assert\` (evaluated after assembly); not allowed in Phase-1 let / for / primitive params / fn`,
+          e.line, e.col ?? 1, 'semantic',
+        );
+      }
+      const resolver = env?.resolveNodeProp;
+      if (!resolver) {
+        throw new DslError(`node geometry property '${e.prop}' requires a Phase-3 scene context`, e.line, e.col ?? 1, 'semantic');
+      }
+      return resolver(target, e.prop);
     }
   }
 }

@@ -1,486 +1,350 @@
-# ============================================================================
-# ART NOUVEAU ILLUMINATED BOTANICAL FOUNTAIN PAVILION   (B3D v3 - Elegant)
-# ============================================================================
+# Belle Epoque Catenary Suspension Bridge - B3D v4 (Complete Fixed)
 
-# ---------------- rich PBR materials ----------------
-mat marble      color:#f4efe6 roughness:0.32 metalness:0.02
-mat stone       color:#cac3b6 roughness:0.86 metalness:0.03
-mat stone_dark  color:#a9a193 roughness:0.90 metalness:0.03
-mat bronze      color:#b08d57 roughness:0.30 metalness:0.94
-mat bronze_dark color:#6f5535 roughness:0.45 metalness:0.90
-mat gold        color:#d8a53c roughness:0.24 metalness:0.95
-mat gold_glow   color:#ffd24a roughness:0.30 metalness:0.25 emissive:#ffb000 emissiveIntensity:2.4
-mat water_mat   color:#6fd8e0 roughness:0.06 metalness:0.00 opacity:0.52
-mat glass       color:#f2fbff roughness:0.10 metalness:0.00 opacity:0.32
-mat amber       color:#ffcf7a roughness:0.20 metalness:0.00 emissive:#ff9d2e emissiveIntensity:3.8
+mat limestone color:#d6cfc2 roughness:0.85
+mat marble color:#f2ede4 roughness:0.42
+mat cobble color:#726d66 roughness:0.92
+mat bronze color:#b38b4d roughness:0.30 metalness:0.88
+mat iron color:#3d434c roughness:0.45 metalness:0.78
+mat glass color:#f2f8fc opacity:0.32 roughness:0.10
+mat amber color:#ffc966 emissive:#ff9424 emissiveIntensity:3.4
+mat rock color:#6e675c roughness:0.95
 
-# ---------------- module-level constants ----------------
-let N_RIBS = 6
+# ---------------------------------------------------------------------------
+# Pure helper curves
+# ---------------------------------------------------------------------------
+fn deckY(x) = 1.55 + 0.95*cos(x*90/14.5)
 
-let CORNER_R    = 2.45
-let PLINTH_TOP  = 0.92
-let CORNER_SIZE = 0.66
-
-# sweeping S-curve arch geometry
-let RIB_U0     = CORNER_R
-let RIB_Y0     = PLINTH_TOP
-let CROWN_RS   = 0.62
-let RIB_U1     = CROWN_RS
-let CROWN_Y    = 4.35
-let RIB_Y1     = CROWN_Y
-let RIB_H      = RIB_Y1 - RIB_Y0
-let RIB_SWING  = 0.42
-let RIB_TAN    = 0.30
-let RIB_BASE_R = 0.105
-let RIB_TIP_R  = 0.032
-let RIB_SEGMENTS = 72
-let RIB_RADIAL   = 12
-
-# central marble plinth + thick scalloped fountain basin
-let MPL_H      = 0.72
-let MPL_R      = 1.34
-let BASIN_IN   = 0.88
-let BASIN_OUT  = 1.22
-let BASIN_RIM  = 0.56
-let BOWL_FLOOR = 0.14
-let WATER_R    = 0.84
-let N_SCALLOP  = 16
-let N_FLUTE    = 24
-
-# hanging lotus lantern
-let N_PETALS      = 8
-let CROWN_TUBE    = 0.085
-let BOSS_DROP     = 0.10
-let LANTERN_Y     = 2.75
-let LANTERN_CAP_Y = 3.12
-let CORE_R        = 0.11
-let GLASS_R       = 0.25
-let COLLAR_R      = 0.22
-let FRAME_R       = 0.36
-
-# ---------------- PURE FUNCTIONS (fn) ----------------
-fn sStep(t) = smoothstep(0, 1, clamp(t, 0, 1))
-fn cornerAngle(k) = k * 360 / N_RIBS
-
-fn archX(t) = lerp(RIB_U0, RIB_U1, sStep(t)) + RIB_SWING * sin(360 * t)
-fn archY(t) = RIB_Y0 + RIB_H * sStep(t)
-fn archR(t) = RIB_BASE_R + (RIB_TIP_R - RIB_BASE_R) * clamp(t, 0, 1)
-fn ribTan(t) = RIB_TAN * sin(180 * t)
-
-fn ribX(t, a) = cos(a) * archX(t) - sin(a) * ribTan(t)
-fn ribY(t, a) = archY(t)
-fn ribZ(t, a) = sin(a) * archX(t) + cos(a) * ribTan(t)
-
-# classic upright Art-Nouveau spiral volute: starts anchored at (0,0,0), curls upward
-let SCROLL_TURNS = 1.6
-fn spiralX(t, s) = s * (1 - 0.82 * t) * cos(90 + 360 * SCROLL_TURNS * t)
-fn spiralY(t, s) = s * (1 - (1 - 0.82 * t) * sin(90 + 360 * SCROLL_TURNS * t))
-fn scrollR(t, r0) = r0 * (1 - 0.82 * t) + 0.005 * t
-
-fn vineR(t, r0) = r0 * (1 - 0.85 * t) + 0.008 * t
-
-# ---------------- mathematical invariants (assert) ----------------
-assert N_RIBS == 6
-assert archR(0) > archR(1)
-assert abs(archX(0) - RIB_U0) < 1e-9
-assert abs(archX(1) - RIB_U1) < 1e-9
-assert abs(archY(0) - PLINTH_TOP) < 1e-9
-assert abs(archY(1) - CROWN_Y) < 1e-9
-assert archY(1) > archY(0)
-assert CROWN_RS < RIB_U0
-assert WATER_R < BASIN_IN - 0.02
-assert BASIN_OUT - BASIN_IN >= 0.30
-assert abs(spiralX(0, 0.4)) < 1e-9
-assert abs(spiralY(0, 0.4)) < 1e-9
-assert GLASS_R > CORE_R + 0.08
-assert FRAME_R > GLASS_R + 0.05
-assert COLLAR_R * 0.707 > CORE_R + 0.04
-
-# ============================================================================
-# STRUCTS
-# ============================================================================
-
-# ---- upright grounded Art-Nouveau spiral volute ----------------------------
-struct ScrollFinial(s=0.38, r0=0.028) {
-  cylinder radiusTop:0.09 radiusBottom:0.12 height:0.06 radialSegments:20 material:bronze name:base
-    at:0,0.03,0
-    anchor socket at:0,0.03,0
-
-  tube radius:scrollR(0, r0) radiusEnd:scrollR(1, r0) tubularSegments:64 radialSegments:8 material:bronze name:curl {
-    for i in 0..=64 {
-      let t = i / 64
-      point spiralX(t, s), spiralY(t, s), 0
-    }
-  }
-    at:0,0.06,0
-    anchor start_tip at:0,0,0
-
-  verify_touch curl.start_tip base.socket tol:0.015
+fn cableY(x) {
+  let ax = abs(x)
+  if ax <= 8.5 { return 3.80 + 5.65*(cosh(x/8.2)-1)/(cosh(8.5/8.2)-1) }
+  let u = (ax - 8.5)/6
+  return 9.45 + (2.60-9.45)*(cosh(1.6*u)-1)/(cosh(1.6)-1)
 }
 
-# ---- side scroll bracket anchored flush against pedestal face --------------
-struct SideScroll(s=0.26, r0=0.016) {
-  cylinder radiusTop:0.045 radiusBottom:0.055 height:0.04 radialSegments:16 material:bronze name:mount
-    at:0,0.02,0
-    anchor socket at:0,0.02,0
+# ---------------------------------------------------------------------------
+# Classical tower column: plinth, fluted shaft, capital, pier head & saddle
+# ---------------------------------------------------------------------------
+struct TowerCore() {
+  lathe segments:40 material:limestone name:plinth {
+    point 0,0
+    point 0.62,0
+    point 0.62,0.10
+    point 0.70,0.10
+    point 0.70,0.18
+    point 0.58,0.22
+    point 0.54,0.22
+    point 0.54,0.58
+    point 0.62,0.60
+    point 0.62,0.66
+    point 0.50,0.70
+    point 0.48,0.90
+    point 0.44,0.95
+    point 0,0.95
+  }
+  verify_manifold plinth
 
-  tube radius:scrollR(0, r0) radiusEnd:scrollR(1, r0) tubularSegments:48 radialSegments:8 material:gold name:curl {
+  cylinder radiusTop:0.30 radiusBottom:0.38 height:7.25 radialSegments:24 heightSegments:28 material:marble name:column
+  at:0,4.575,0
+  subdivide level:1
+  for a in 0..360 step 30 {
+    for j in 0..16 {
+      let yy = -3.30 + j*0.44
+      sculpt mode:push at:cos(a)*0.34,yy,sin(a)*0.34 radius:0.15 strength:0.018 falloff:smooth
+    }
+  }
+
+  lathe segments:32 material:marble name:capital {
+    point 0,0
+    point 0.30,0
+    point 0.30,0.05
+    point 0.42,0.09
+    point 0.48,0.16
+    point 0.50,0.22
+    point 0.50,0.26
+    point 0,0.26
+  }
+  at:0,8.20,0
+
+  box width:0.86 height:0.74 depth:0.86 material:limestone name:pier_head
+  at:0,8.83,0
+
+  box width:0.98 height:0.14 depth:0.98 material:marble name:pier_cornice
+  at:0,9.27,0
+
+  box width:0.42 height:0.14 depth:0.44 material:bronze name:saddle
+  at:0,9.41,0
+  anchor seat at:0,0.04,0 dir:0,1,0
+}
+
+# ---------------------------------------------------------------------------
+# Overhead open portal arch + bronze crest scroll
+# ---------------------------------------------------------------------------
+struct PortalArch() {
+  tube radius:0.26 radiusEnd:0.26 radialSegments:14 tubularSegments:48 material:limestone name:lintel {
     for i in 0..=48 {
-      let t = i / 48
-      point spiralX(t, s), spiralY(t, s), 0
+      let t = i/48
+      point 0,bezier3(8.75,9.32,9.32,8.75,t),bezier3(-2.95,-1.6,1.6,2.95,t)
     }
   }
-    at:0,0.04,0
-    anchor start_tip at:0,0,0
 
-  verify_touch curl.start_tip mount.socket tol:0.015
-}
-
-# ---- sculpted stone corner plinth (clean stepped stone + inner scroll) ----
-struct CornerPlinth(k, size=CORNER_SIZE, h=PLINTH_TOP) {
-  box width:size*1.24 height:0.14 depth:size*1.24 material:stone name:foot_slab
-    at:0,0.07,0
-
-  box width:size*1.12 height:0.10 depth:size*1.12 material:stone_dark name:lower_step
-    at:0,0.19,0
-
-  box width:size*1.00 height:h-0.40 depth:size*1.00 material:stone name:dado
-    at:0,(h-0.40)/2+0.24,0
-    anchor inner_wall at:-size*0.50, 0.08, 0
-
-  box width:size*1.10 height:0.10 depth:size*1.10 material:stone_dark name:cornice
-    at:0,h-0.16,0
-
-  box width:size*1.02 height:0.08 depth:size*1.02 material:marble name:capital
-    at:0,h-0.04,0
-    anchor rib_socket at:0,0.04,0
-
-  # bronze mounting collar seated cleanly on top of capital for the arch rib
-  cylinder radiusTop:0.13 radiusBottom:0.17 height:0.06 radialSegments:20 material:bronze name:rib_collar
-    at:0,h+0.03,0
-
-  # delicate gold Art-Nouveau scroll bracket anchored flush to the inner stone face
-  SideScroll(s:0.24, r0:0.015, name:bracket)
-    at:-size*0.50, (h-0.40)/2 + 0.32, 0
-    rot:0, 0, 90
-
-  verify_grounded foot_slab
-  verify_seated rib_collar capital
-  verify_touch bracket.mount.socket dado.inner_wall tol:0.045
-}
-
-# ---- ornate upper crown ----------------------------------------------------
-struct Crown(ringR=CROWN_RS, tubeR=CROWN_TUBE) {
-  let hubH = 0.30
-
-  torus radius:ringR tube:tubeR radialSegments:18 tubularSegments:96 material:bronze name:crown_ring
-    at:0,0,0
-    rot 90 0 0
-    anchor socket0 at:cos(cornerAngle(0))*ringR, sin(cornerAngle(0))*ringR, 0
-    anchor socket1 at:cos(cornerAngle(1))*ringR, sin(cornerAngle(1))*ringR, 0
-    anchor socket2 at:cos(cornerAngle(2))*ringR, sin(cornerAngle(2))*ringR, 0
-    anchor socket3 at:cos(cornerAngle(3))*ringR, sin(cornerAngle(3))*ringR, 0
-    anchor socket4 at:cos(cornerAngle(4))*ringR, sin(cornerAngle(4))*ringR, 0
-    anchor socket5 at:cos(cornerAngle(5))*ringR, sin(cornerAngle(5))*ringR, 0
-
-  torus radius:ringR+tubeR+0.04 tube:0.022 radialSegments:14 tubularSegments:96 material:gold name:crown_outer
-    at:0,0,0
-    rot 90 0 0
-
-  torus radius:ringR-tubeR-0.03 tube:0.018 radialSegments:14 tubularSegments:96 material:gold name:crown_inner
-    at:0,0,0
-    rot 90 0 0
-
-  # radial spokes linking crown ring to central hub
-  for s in 0..N_RIBS {
-    let sa = cornerAngle(s)
-    cylinder radiusTop:0.020 radiusBottom:0.020 height:ringR radialSegments:8 material:bronze name:spoke
-      at:cos(sa)*ringR*0.5, 0, sin(sa)*ringR*0.5
-      rot:0, -sa, 90
-  }
-
-  # delicate gold trim studs around the crown ring (no blocky cubes)
-  for j in 0..12 {
-    let aj = j * 360 / 12
-    cylinder radiusTop:0.016 radiusBottom:0.024 height:0.045 radialSegments:10 material:gold name:stud
-      at:cos(aj)*ringR, tubeR*0.95, sin(aj)*ringR
-  }
-
-  # upper crown hub + bottom suspension boss
-  cylinder radiusTop:0.17 radiusBottom:0.22 height:hubH radialSegments:24 material:bronze name:hub
-    at:0, tubeR + hubH/2, 0
-    anchor hub_top at:0, hubH/2, 0
-
-  cylinder radiusTop:0.20 radiusBottom:0.10 height:BOSS_DROP radialSegments:20 material:bronze_dark name:crown_boss
-    at:0, -BOSS_DROP/2, 0
-    anchor suspend at:0, -BOSS_DROP/2, 0
-
-  # iconic Art-Nouveau spiral finial seated directly on top of crown hub
-  ScrollFinial(s:0.38, r0:0.026, name:finial)
-    at:0, tubeR + hubH, 0
-
-  verify_seated finial hub tol:0.02
-}
-
-# ============================================================================
-# CENTRAL MARBLE PLINTH + THICK SCALLOPED BASIN
-# ============================================================================
-
-lathe segments:72 arc:360 material:marble name:marble_plinth {
-  point 0, 0
-  point 1.54, 0
-  point 1.54, 0.09
-  point 1.42, 0.15
-  point 1.42, 0.23
-  point 1.28, 0.30
-  point 1.28, 0.34
-  point 1.18, 0.40
-  point 1.18, MPL_H-0.16
-  point 1.30, MPL_H-0.10
-  point 1.30, MPL_H-0.03
-  point MPL_R, MPL_H
-  point 0, MPL_H
-}
-subdivide level:1
-for j in 0..N_FLUTE {
-  let ang = j * 360 / N_FLUTE
-  let fr = 1.18
-  let fy = MPL_H * 0.5
-  if j % 2 == 0 {
-    sculpt mode:push at:cos(ang)*fr, fy, sin(ang)*fr radius:0.16 strength:0.045
-  } else {
-    sculpt mode:pull at:cos(ang)*fr, fy, sin(ang)*fr radius:0.16 strength:0.035
-  }
-}
-smooth iterations:1
-at:0,0,0
-verify_grounded marble_plinth
-
-lathe segments:96 arc:360 material:marble name:basin {
-  point 0, 0.0
-  point BASIN_OUT-0.04, 0.0
-  point BASIN_OUT-0.02, 0.18
-  point BASIN_OUT, 0.38
-  point BASIN_OUT, BASIN_RIM
-  point BASIN_OUT-0.14, BASIN_RIM
-  point BASIN_IN, BASIN_RIM
-  point BASIN_IN, BOWL_FLOOR
-  point 0, BOWL_FLOOR
-}
-subdivide level:1
-for j in 0..N_SCALLOP {
-  let ang = j * 360 / N_SCALLOP
-  let ry = 0.38
-  if j % 2 == 0 {
-    sculpt mode:pull at:cos(ang)*BASIN_OUT, ry, sin(ang)*BASIN_OUT radius:0.16 strength:0.045
-  } else {
-    sculpt mode:push at:cos(ang)*BASIN_OUT, ry, sin(ang)*BASIN_OUT radius:0.15 strength:0.030
-  }
-}
-smooth iterations:1
-at:0,MPL_H,0
-verify_seated basin marble_plinth
-
-# translucent aqua water + submerged glowing golden ring
-cylinder radiusTop:WATER_R radiusBottom:WATER_R height:0.24 radialSegments:48 heightSegments:1 openEnded:false material:water_mat name:water
-  at:0,MPL_H + 0.30,0
-
-torus radius:0.56 tube:0.045 radialSegments:16 tubularSegments:64 material:gold_glow name:submerged_ring
-  at:0,MPL_H + 0.20,0
-  rot 90 0 0
-
-# ============================================================================
-# SIX SCULPTED CORNER PLINTHS (radially oriented) + CROWN + SIX RIBS
-# ============================================================================
-
-CornerPlinth(0, name:plinth0)
-  at:cos(cornerAngle(0))*CORNER_R, 0, sin(cornerAngle(0))*CORNER_R
-  rot:0, -cornerAngle(0), 0
-CornerPlinth(1, name:plinth1)
-  at:cos(cornerAngle(1))*CORNER_R, 0, sin(cornerAngle(1))*CORNER_R
-  rot:0, -cornerAngle(1), 0
-CornerPlinth(2, name:plinth2)
-  at:cos(cornerAngle(2))*CORNER_R, 0, sin(cornerAngle(2))*CORNER_R
-  rot:0, -cornerAngle(2), 0
-CornerPlinth(3, name:plinth3)
-  at:cos(cornerAngle(3))*CORNER_R, 0, sin(cornerAngle(3))*CORNER_R
-  rot:0, -cornerAngle(3), 0
-CornerPlinth(4, name:plinth4)
-  at:cos(cornerAngle(4))*CORNER_R, 0, sin(cornerAngle(4))*CORNER_R
-  rot:0, -cornerAngle(4), 0
-CornerPlinth(5, name:plinth5)
-  at:cos(cornerAngle(5))*CORNER_R, 0, sin(cornerAngle(5))*CORNER_R
-  rot:0, -cornerAngle(5), 0
-
-verify_grounded plinth0
-verify_grounded plinth1
-verify_grounded plinth2
-verify_grounded plinth3
-verify_grounded plinth4
-verify_grounded plinth5
-
-Crown(name:crown)
-  at:0,CROWN_Y,0
-verify_seated crown.finial crown.hub
-
-# ---- six main sweeping S-curve bronze ribs ----
-let a0 = cornerAngle(0)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib0 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a0), ribY(t, a0), ribZ(t, a0)
-  }
-}
-  anchor start at:ribX(0,a0), ribY(0,a0), ribZ(0,a0)
-  anchor tip at:ribX(1,a0), ribY(1,a0), ribZ(1,a0)
-verify_touch rib0.start plinth0.capital.rib_socket tol:0.03
-verify_touch rib0.tip crown.crown_ring.socket0 tol:0.03
-
-let a1 = cornerAngle(1)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib1 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a1), ribY(t, a1), ribZ(t, a1)
-  }
-}
-  anchor start at:ribX(0,a1), ribY(0,a1), ribZ(0,a1)
-  anchor tip at:ribX(1,a1), ribY(1,a1), ribZ(1,a1)
-verify_touch rib1.start plinth1.capital.rib_socket tol:0.03
-verify_touch rib1.tip crown.crown_ring.socket1 tol:0.03
-
-let a2 = cornerAngle(2)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib2 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a2), ribY(t, a2), ribZ(t, a2)
-  }
-}
-  anchor start at:ribX(0,a2), ribY(0,a2), ribZ(0,a2)
-  anchor tip at:ribX(1,a2), ribY(1,a2), ribZ(1,a2)
-verify_touch rib2.start plinth2.capital.rib_socket tol:0.03
-verify_touch rib2.tip crown.crown_ring.socket2 tol:0.03
-
-let a3 = cornerAngle(3)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib3 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a3), ribY(t, a3), ribZ(t, a3)
-  }
-}
-  anchor start at:ribX(0,a3), ribY(0,a3), ribZ(0,a3)
-  anchor tip at:ribX(1,a3), ribY(1,a3), ribZ(1,a3)
-verify_touch rib3.start plinth3.capital.rib_socket tol:0.03
-verify_touch rib3.tip crown.crown_ring.socket3 tol:0.03
-
-let a4 = cornerAngle(4)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib4 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a4), ribY(t, a4), ribZ(t, a4)
-  }
-}
-  anchor start at:ribX(0,a4), ribY(0,a4), ribZ(0,a4)
-  anchor tip at:ribX(1,a4), ribY(1,a4), ribZ(1,a4)
-verify_touch rib4.start plinth4.capital.rib_socket tol:0.03
-verify_touch rib4.tip crown.crown_ring.socket4 tol:0.03
-
-let a5 = cornerAngle(5)
-tube radius:archR(0) radiusEnd:archR(1) radialSegments:RIB_RADIAL tubularSegments:RIB_SEGMENTS material:bronze name:rib5 {
-  for i in 0..RIB_SEGMENTS {
-    let t = i / (RIB_SEGMENTS - 1)
-    point ribX(t, a5), ribY(t, a5), ribZ(t, a5)
-  }
-}
-  anchor start at:ribX(0,a5), ribY(0,a5), ribZ(0,a5)
-  anchor tip at:ribX(1,a5), ribY(1,a5), ribZ(1,a5)
-verify_touch rib5.start plinth5.capital.rib_socket tol:0.03
-verify_touch rib5.tip crown.crown_ring.socket5 tol:0.03
-
-# ---- delicate golden curling tendrils wrapping ribs (anchored at both ends) ----
-for k in 0..N_RIBS {
-  let a = cornerAngle(k)
-  let ca = cos(a)
-  let sa = sin(a)
-  tube radius:vineR(0,0.018) radiusEnd:vineR(1,0.018) tubularSegments:48 radialSegments:8 material:gold name:tendril {
-    for i in 0..48 {
-      let t = i / 47
-      let u = archX(t)
-      let v = archY(t)
-      let w = ribTan(t)
-      let off = 0.14 * sin(180 * t)
-      let ang = 540 * t
-      let baseX = ca*u - sa*w
-      let baseZ = sa*u + ca*w
-      let spiralX = cos(ang)*off
-      let spiralZ = sin(ang)*off
-      point baseX + ca*spiralX - sa*spiralZ, v, baseZ + sa*spiralX + ca*spiralZ
+  tube radius:0.065 radiusEnd:0.035 radialSegments:10 tubularSegments:28 material:bronze name:crest_p {
+    for i in 0..=28 {
+      let t = i/28
+      point 0,bezier3(9.14,9.88,9.82,9.22,t),bezier3(0.0,0.65,1.55,2.15,t)
     }
   }
+  mirror z
 }
 
-# ============================================================================
-# VERTICAL SUSPENSION ROD + HANGING LOTUS LANTERN (ONLY THE CENTRAL BULB)
-# ============================================================================
-
-let SUSP_TOP_Y = CROWN_Y - BOSS_DROP
-let SUSP_H     = SUSP_TOP_Y - LANTERN_CAP_Y
-
-cylinder radiusTop:0.016 radiusBottom:0.016 height:SUSP_H radialSegments:12 material:bronze name:hang_rod
-  at:0, LANTERN_CAP_Y + SUSP_H/2, 0
-  anchor top at:0, SUSP_H/2, 0
-  anchor bottom at:0, -SUSP_H/2, 0
-
-verify_touch hang_rod.top crown.crown_boss.suspend tol:0.015
-
-group lantern {
-  cylinder radiusTop:0.08 radiusBottom:COLLAR_R height:0.08 radialSegments:20 material:bronze name:cap
-    at:0, LANTERN_CAP_Y - LANTERN_Y - 0.04, 0
-    anchor top_socket at:0, 0.04, 0
-
-  cylinder radiusTop:COLLAR_R radiusBottom:0.05 height:0.07 radialSegments:20 material:bronze name:bottom_cap
-    at:0, -0.33, 0
-
-  # ONLY ONE central glowing warm amber bulb
-  sphere radius:CORE_R widthSegments:24 heightSegments:16 material:amber name:crystal
-    at:0, 0, 0
-
-  # frosted glass bell enclosing bulb (bottom-to-top outward normals!)
-  lathe segments:32 arc:360 material:glass name:glass_bell {
-    point 0.00, -0.28
-    point 0.17, -0.24
-    point GLASS_R, -0.08
-    point GLASS_R,  0.10
-    point 0.17,  0.25
-    point 0.00,  0.29
+# ---------------------------------------------------------------------------
+# Sculpted riverbank anchor pier, grounded at y=0, seat at y=2.6
+# ---------------------------------------------------------------------------
+struct AnchorPier() {
+  lathe segments:32 material:limestone name:pier {
+    point 0,0
+    point 0.66,0
+    point 0.66,0.16
+    point 0.74,0.16
+    point 0.74,0.24
+    point 0.58,0.30
+    point 0.54,0.80
+    point 0.52,1.45
+    point 0.44,1.50
+    point 0.42,2.30
+    point 0.48,2.38
+    point 0.48,2.54
+    point 0.38,2.60
+    point 0,2.60
   }
-    at:0, 0, 0
+  verify_manifold pier
+  cylinder radius:0.18 height:0.10 radialSegments:16 material:bronze name:cable_seat
+  at:0,2.55,0
+  anchor seat at:0,0.05,0 dir:0,1,0
+}
 
-  torus radius:FRAME_R tube:0.012 radialSegments:12 tubularSegments:48 material:bronze_dark name:core_ring
-    at:0, 0, 0
-    rot:90,0,0
+# ---------------------------------------------------------------------------
+# Bronze portal suspension bracket
+# ---------------------------------------------------------------------------
+struct PortalBracket() {
+  cylinder radiusTop:0.09 radiusBottom:0.13 height:0.22 radialSegments:12 material:bronze name:stem
+  at:0,-0.11,0
+  anchor suspension at:0,-0.11,0 dir:0,-1,0
+}
 
-  # 8 curved bronze ribs bowing cleanly around glass bell + bulb (verified inside loop)
-  for p in 0..N_PETALS {
-    let ang = p * 360 / N_PETALS
-    let ca = cos(ang)
-    let sa = sin(ang)
-    tube radius:0.012 radiusEnd:0.010 tubularSegments:20 radialSegments:8 material:bronze name:rib_arc {
-      for i in 0..=20 {
-        let t = i / 20
-        let rr = lerp(COLLAR_R, FRAME_R, sin(180 * t))
-        let yy = lerp(0.29, -0.29, t)
-        point ca * rr, yy, sa * rr
+# ---------------------------------------------------------------------------
+# Hanging frosted-glass tulip lantern
+# ---------------------------------------------------------------------------
+struct PortalLantern() {
+  cylinder radius:0.028 height:0.52 radialSegments:10 material:bronze name:hang_rod
+  at:0,-0.26,0
+  anchor hook at:0,0.26,0 dir:0,1,0
+
+  lathe segments:24 material:bronze name:finial {
+    point 0,0
+    point 0.09,0.005
+    point 0.12,0.05
+    point 0.10,0.10
+    point 0.06,0.12
+    point 0,0.12
+  }
+  at:0,-0.58,0
+
+  lathe segments:32 material:glass name:glass_globe {
+    point 0,0
+    point 0.18,0.02
+    point 0.28,0.12
+    point 0.31,0.30
+    point 0.27,0.45
+    point 0.18,0.56
+    point 0.10,0.62
+    point 0,0.63
+  }
+  at:0,-1.15,0
+
+  sphere radius:0.11 widthSegments:20 heightSegments:12 material:amber name:bulb
+  at:0,-0.90,0
+
+  for a in 0..360 step 90 {
+    tube radius:0.022 radiusEnd:0.022 radialSegments:6 tubularSegments:20 material:bronze name:rib {
+      point cos(a)*0.33,-1.08,sin(a)*0.33
+      point cos(a)*0.36,-0.90,sin(a)*0.36
+      point cos(a)*0.31,-0.70,sin(a)*0.31
+      point cos(a)*0.21,-0.58,sin(a)*0.21
+    }
+    verify_mesh_apart rib bulb min:0.02
+    verify_mesh_apart rib glass_globe min:0.005
+  }
+
+  verify_manifold glass_globe
+  verify_inside bulb glass_globe margin:0.02
+  assert bulb.width < glass_globe.width * 0.65
+}
+
+# ---------------------------------------------------------------------------
+# Main bridge assembly
+# ---------------------------------------------------------------------------
+group bridge_structure {
+
+  # ---- four open twin-column portals at +/-8.5, +/-2.95 ----
+  TowerCore(name:tower_core)
+  at:8.5,0,2.95
+  mirror z
+  mirror x
+
+  # ---- open overhead portals + tie rods ----
+  group tower_portal {
+    PortalArch(name:arch_xp)
+    at:8.5,0,0
+    mirror x
+  }
+
+  cylinder radius:0.045 height:1 radialSegments:8 material:iron name:tie_xp
+  link_span tie_xp from at:8.5,8.58,-2.95 to at:8.5,8.58,2.95
+  cylinder radius:0.045 height:1 radialSegments:8 material:iron name:tie_xn
+  link_span tie_xn from at:-8.5,8.58,-2.95 to at:-8.5,8.58,2.95
+
+  # ---- gently arched cobble roadway ----
+  extrude depth:5 bevel:0.04 bevelSegments:2 steps:1 material:cobble name:deck {
+    for i in 0..=28 {
+      let x = -14.5 + i*29/28
+      point x,deckY(x)-0.42
+    }
+    for i in 0..=28 {
+      let x = 14.5 - i*29/28
+      point x,deckY(x)
+    }
+  }
+  at:0,0,-2.5
+
+  # ---- stepping stone abutments under the deck ends ----
+  box width:1.40 height:1.20 depth:5.20 material:limestone name:abutment_xp
+  at:13.8,0.60,0
+  box width:1.40 height:1.20 depth:5.20 material:limestone name:abutment_xn
+  at:-13.8,0.60,0
+
+  # ---- stepped abutment stairs down to ground ----
+  group stairs_xp {
+    for s in 0..5 {
+      let top = 1.55 - s*0.31
+      box width:0.30 height:top depth:4.60 material:cobble name:step
+      at:14.65+s*0.30,top/2,0
+    }
+  }
+  group stairs_xn {
+    for s in 0..5 {
+      let top = 1.55 - s*0.31
+      box width:0.30 height:top depth:4.60 material:cobble name:step
+      at:-14.65-s*0.30,top/2,0
+    }
+  }
+
+  # ---- marble curbs, iron handrails, slender balustrade posts ----
+  extrude depth:0.18 bevel:0.02 bevelSegments:1 steps:1 material:marble name:curb_p {
+    for i in 0..=28 {
+      let x = -14.5 + i*29/28
+      point x,deckY(x)
+    }
+    for i in 0..=28 {
+      let x = 14.5 - i*29/28
+      point x,deckY(x)+0.16
+    }
+  }
+  at:0,0,2.46
+  extrude depth:0.18 bevel:0.02 bevelSegments:1 steps:1 material:marble name:curb_n {
+    for i in 0..=28 {
+      let x = -14.5 + i*29/28
+      point x,deckY(x)
+    }
+    for i in 0..=28 {
+      let x = 14.5 - i*29/28
+      point x,deckY(x)+0.16
+    }
+  }
+  at:0,0,-2.46
+
+  tube radius:0.045 radiusEnd:0.045 radialSegments:8 tubularSegments:64 material:iron name:handrail_p {
+    for i in 0..=40 {
+      let x = -14.5 + i*29/40
+      point x,deckY(x)+0.95,2.55
+    }
+  }
+  tube radius:0.045 radiusEnd:0.045 radialSegments:8 tubularSegments:64 material:iron name:handrail_n {
+    for i in 0..=40 {
+      let x = -14.5 + i*29/40
+      point x,deckY(x)+0.95,-2.55
+    }
+  }
+
+  for i in 0..=18 {
+    let x = -13.5 + i*1.5
+    cylinder radius:0.035 height:1 radialSegments:6 material:iron name:post_p
+    link_span post_p from at:x,deckY(x)+0.16,2.55 to at:x,deckY(x)+0.95,2.55
+    cylinder radius:0.035 height:1 radialSegments:6 material:iron name:post_n
+    link_span post_n from at:x,deckY(x)+0.16,-2.55 to at:x,deckY(x)+0.95,-2.55
+  }
+
+  # ---- two sweeping under-deck bezier3 arch ribs ----
+  tube radius:0.12 radiusEnd:0.10 radialSegments:8 tubularSegments:40 material:iron name:rib_p {
+    for i in 0..=40 {
+      let t = i/40
+      point -14.5 + 29*t,bezier3(0.80,2.5065,2.5065,0.80,t),2.40
+    }
+  }
+  tube radius:0.12 radiusEnd:0.10 radialSegments:8 tubularSegments:40 material:iron name:rib_n {
+    for i in 0..=40 {
+      let t = i/40
+      point -14.5 + 29*t,bezier3(0.80,2.5065,2.5065,0.80,t),-2.40
+    }
+  }
+
+  # ---- true cosh() main cables aligned to z=+/-2.95 saddles ----
+  group main_cables {
+    tube radius:0.095 radiusEnd:0.095 radialSegments:10 tubularSegments:96 material:iron name:cable {
+      for i in 0..=96 {
+        let x = -14.5 + i*29/96
+        point x,cableY(x),0
       }
     }
-    verify_apart crystal rib_arc min:0.02
   }
+  at:0,0,2.95
+
+  group main_cables_neg {
+    tube radius:0.095 radiusEnd:0.095 radialSegments:10 tubularSegments:96 material:iron name:cable {
+      for i in 0..=96 {
+        let x = -14.5 + i*29/96
+        point x,cableY(x),0
+      }
+    }
+  }
+  at:0,0,-2.95
+
+  # ---- transverse deck outrigger floorbeams + plumb vertical link_span suspenders ----
+  for i in 0..=10 {
+    let x = -7.5 + i*1.5
+    let ybeam = deckY(x) - 0.16
+    box width:0.16 height:0.16 depth:6.15 material:iron name:floorbeam
+    at:x,ybeam,0
+    for s in 0..2 {
+      let zc = 2.95 - 5.90*s
+      cylinder radius:0.032 height:1 radialSegments:6 material:iron name:susp
+      link_span susp from at:x,cableY(x),zc to at:x,ybeam+0.08,zc
+    }
+  }
+
+  # ---- four grounded anchor piers aligned to z=+/-2.95 ----
+  AnchorPier(name:anchor_pier)
+  at:14.5,0,2.95
+  mirror z
+  mirror x
+
+  # ---- two hanging frosted-glass portal lanterns linked under lintel ----
+  PortalBracket(name:bracket_xp)
+  at:8.5,9.02,0
+  PortalBracket(name:bracket_xn)
+  at:-8.5,9.02,0
+
+  PortalLantern(name:lantern_xp)
+  link lantern_xp.hang_rod.hook to bracket_xp.stem.suspension align:opposite
+  PortalLantern(name:lantern_xn)
+  link lantern_xn.hang_rod.hook to bracket_xn.stem.suspension align:opposite
 }
-  at:0,LANTERN_Y,0
-
-verify_touch hang_rod.bottom lantern.cap.top_socket tol:0.015
-
-# lantern clearance above water & basin
-verify_apart lantern basin min:0.5
-verify_apart lantern water min:0.5
-verify_apart lantern marble_plinth min:0.5
-verify_apart lantern submerged_ring min:0.5

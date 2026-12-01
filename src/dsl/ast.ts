@@ -9,13 +9,31 @@ export type BinOp =
 /** Unary operators. v1 `-`/`+`, v2 adds `!`. */
 export type UnaryOp = '-' | '+' | '!';
 
+/** B3D v4 read-only world-space geometric node property (Phase-3 `assert` only). */
+export type NodeProp =
+  | 'minX' | 'maxX' | 'minY' | 'maxY' | 'minZ' | 'maxZ'
+  | 'width' | 'height' | 'depth'
+  | 'cx' | 'cy' | 'cz'
+  | 'tris';
+
+/** All known node-property names. */
+export const NODE_PROPS: ReadonlySet<string> = new Set<NodeProp>([
+  'minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ',
+  'width', 'height', 'depth', 'cx', 'cy', 'cz', 'tris',
+]);
+
+/** `node.prop` reference; `node` (concrete scene node) captured in Phase 1, read in Phase 3. */
+export type NodePropRef = { kind: 'nodeProp'; path: string[]; prop: NodeProp; line: number; col?: number; node?: unknown };
+
 export type Expr =
   | { kind: 'num'; value: number }
   | { kind: 'var'; name: string; line: number; col?: number }
   | { kind: 'unary'; op: UnaryOp; arg: Expr }
   | { kind: 'bin'; op: BinOp; left: Expr; right: Expr }
   /** Built-in math call (closed allowlist; resolved in expr.ts, never struct calls). */
-  | { kind: 'call'; name: string; args: Expr[]; line: number; col?: number };
+  | { kind: 'call'; name: string; args: Expr[]; line: number; col?: number }
+  /** B3D v4 `node.prop` read-only world-space geometry (only valid in Phase-3 `assert`). */
+  | NodePropRef;
 
 export type ParamValue =
   | { kind: 'expr'; expr: Expr }
@@ -70,10 +88,24 @@ export type VerifyRef =
   /** `at:x,y,z` literal world-space point. */
   | { kind: 'at'; x: Expr; y: Expr; z: Expr; line: number; col: number }
   /** named node / `node.anchor` / `node.a.b` chain resolved in scoped nodeRefs. */
-  | { kind: 'node'; path: string[]; line: number; col: number };
+  | { kind: 'node'; path: string[]; line: number; col: number }
+  /** B3D v4 `scene` keyword: whole-scene reference (verify_connected / verify_no_duplicates / verify_symmetric). */
+  | { kind: 'scene'; line: number; col: number };
 
 /** B3D v3 verifier kinds. */
-export type ContractKind = 'assert' | 'verify_touch' | 'verify_seated' | 'verify_grounded' | 'verify_apart';
+export type ContractKind =
+  | 'assert' | 'verify_touch' | 'verify_seated' | 'verify_grounded' | 'verify_apart'
+  // ---- B3D v4 coherence verifiers ----
+  | 'verify_manifold'
+  | 'verify_connected'
+  | 'verify_mesh_apart'
+  | 'verify_inside'
+  | 'verify_symmetric'
+  | 'verify_upright'
+  | 'verify_no_duplicates';
+
+/** B3D v4 `link` alignment mode. */
+export type LinkAlign = 'none' | 'opposite' | 'parallel';
 
 export type Axis = 'x' | 'y' | 'z';
 export type SculptMode = 'push' | 'pull' | 'smooth' | 'pinch';
@@ -134,8 +166,8 @@ export type Statement =
   | { kind: 'fn'; def: FnDef; line: number; col: number }
   /** `tube radius radiusEnd radialSegments tubularSegments closed ... { point x,y,z + let/if/for }`. */
   | { kind: 'tube'; params: Param[]; block: PointBlock; line: number; col?: number }
-  /** `anchor <name> at:x,y,z` invisible local-space reference point on current node; 0 triangles. */
-  | { kind: 'anchor'; name: string; at: [Expr, Expr, Expr]; line: number; col: number }
+  /** `anchor <name> at:x,y,z [dir:x,y,z] [up:x,y,z]` invisible local-space reference; 0 triangles. */
+  | { kind: 'anchor'; name: string; at: [Expr, Expr, Expr]; dir?: [Expr, Expr, Expr]; up?: [Expr, Expr, Expr]; line: number; col: number }
   /** `assert <expr>` non-destructive contract; 0 triangles. */
   | { kind: 'assert'; expr: Expr; line: number; col: number }
   /** `verify_touch <refA> <refB> [tol:expr]`. */
@@ -145,4 +177,23 @@ export type Statement =
   /** `verify_grounded <node> [tol:expr]`. */
   | { kind: 'verify_grounded'; node: VerifyRef; tol: Expr; line: number; col: number }
   /** `verify_apart <nodeA> <nodeB> [min:expr]`. */
-  | { kind: 'verify_apart'; a: VerifyRef; b: VerifyRef; min: Expr; line: number; col: number };
+  | { kind: 'verify_apart'; a: VerifyRef; b: VerifyRef; min: Expr; line: number; col: number }
+  // ---- B3D v4 ----
+  /** `verify_manifold <node>`. */
+  | { kind: 'verify_manifold'; node: VerifyRef; line: number; col: number }
+  /** `verify_connected <groupOrScene> [tol:expr]`. */
+  | { kind: 'verify_connected'; node: VerifyRef; tol: Expr; line: number; col: number }
+  /** `verify_mesh_apart <nodeA> <nodeB> [min:expr]`. */
+  | { kind: 'verify_mesh_apart'; a: VerifyRef; b: VerifyRef; min: Expr; line: number; col: number }
+  /** `verify_inside <innerNode> <outerNode> [margin:expr]`. */
+  | { kind: 'verify_inside'; inner: VerifyRef; outer: VerifyRef; margin: Expr; line: number; col: number }
+  /** `verify_symmetric <nodeOrGroup> axis:x|y|z [tol:expr]`. */
+  | { kind: 'verify_symmetric'; node: VerifyRef; axis: Axis; tol: Expr; line: number; col: number }
+  /** `verify_upright <node> [maxTilt:expr]`. */
+  | { kind: 'verify_upright'; node: VerifyRef; maxTilt: Expr; line: number; col: number }
+  /** `verify_no_duplicates <groupOrScene> [tol:expr]`. */
+  | { kind: 'verify_no_duplicates'; node: VerifyRef; tol: Expr; line: number; col: number }
+  /** `link <sourceRef> to <targetRef> [align:none|opposite|parallel]`. */
+  | { kind: 'link'; source: VerifyRef; target: VerifyRef; align: LinkAlign; line: number; col: number }
+  /** `link_span <barNode> from <refA> to <refB> [axis:x|y|z]`. */
+  | { kind: 'link_span'; bar: VerifyRef; a: VerifyRef; b: VerifyRef; axis: Axis; line: number; col: number };

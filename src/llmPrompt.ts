@@ -1,23 +1,44 @@
-/** Concise B3D v3 reference for external LLMs (copied by the "Copy LLM Prompt" button). */
-export const LLM_PROMPT = `You generate B3D v3, a compact line/block 3D modeling DSL rendered with Three.js. Output ONLY B3D code.
+/** Concise B3D v4 reference for external LLMs (copied by the "Copy LLM Prompt" button). */
+export const LLM_PROMPT = `You generate B3D v4, a compact line/block 3D modeling DSL rendered with Three.js. Output ONLY B3D code.
+B3D v4 is 100% backward compatible with B3D v1 + v2 + v3 (everything below keeps working).
 
 SYNTAX
-- One statement per line. # starts a comment. Blocks { } nest. No semicolons. No eval. B3D v1 + v2 fully supported.
+- One statement per line. # starts a comment. Blocks { } nest. No semicolons. No eval. B3D v1 + v2 + v3 fully supported.
 - Numbers: 1, -1, .5, 1e-3. Angles in DEGREES. Colors #rgb/#rrggbb.
 - Vectors are CANONICAL comma form: key:x,y,z  e.g. at:1,0,-0.5, offset:1,0,0, at:1+a,0,0. (Space form key:x y z only for tight atoms.)
 - Vector components are full expressions; only TOP-LEVEL commas split components: at:clamp(x,-1,1),0.5,lerp(0,2,t) works.
 - Current node: a primitive/group/struct creates it; following transform/modifier lines apply to it; modifiers apply in source order.
-- Dot-access . token: node.anchor (see anchors). NOT emitted for .., ..=, or .5/1.5/1./0..8.
+- Dot-access . token: node.anchor (see anchors); node.prop in assert (see node geometry). NOT emitted for .., ..=, or .5/1.5/1./0..8.
 
 EXPRESSIONS (numeric; no eval; short-circuit && ||)
 - let name = <expr>   # numeric vars; scoped to current block. consts pi tau e true false.
 - operators: + - * / %  ( ) unary - +   comparison == != < <= > >=   boolean && || !   (comparisons -> 1/0; truthy = nonzero)
 - precedence loosest->tightest: || < && < ! < cmp < +- < */% < unary < atom. % = remainder; a % 0 -> error; 1/0 -> error.
-- MATH BUILTINS (degrees trig!):
+- MATH BUILTINS (degrees trig!), closed allowlist, pure + deterministic (NO eval / new Function / Math.random):
   sin cos tan asin acos atan2(y,x)              # asin/acos->degrees; domain [-1,1]
   sqrt abs pow(b,e) min(...) max(...) clamp(x,lo,hi)   # clamp lo<=hi else error
   floor ceil round lerp(a,b,t) smoothstep(e0,e1,x) rad deg
 - e.g. at:cos(a)*r,0,sin(a)*r   at:lerp(0,1,t)   if i % 2 == 0 ...
+
+B3D v4 EXTENDED PARAMETRIC MATH (all pure/deterministic; trig in DEGREES; DslError on bad domain/arity)
+  PARAMETRIC CURVES (scalar; apply per-component for vectors):
+    bezier2(p0,p1,p2,t)  bezier3(p0,p1,p2,p3,t)  hermite(p0,m0,p1,m1,t)  catmull(p0,p1,p2,p3,t)
+  HYPERBOLIC & EXP/LOG:
+    sinh(x) cosh(x) tanh(x) exp(x)  ln(x)   log10(x)   # ln/log10: x<=0 -> DslError
+    sign(x) fract(x)                                   # fract = x-floor(x)
+  VECTOR / ORIENTATION SCALARS:
+    hypot2(x,y) hypot3(x,y,z) dist2(x1,y1,x2,y2) dist3(x1,y1,z1,x2,y2,z2) dot2(x1,y1,x2,y2) dot3(x1,y1,z1,x2,y2,z2)
+    yawTo(dx,dz) pitchTo(dx,dy,dz)                     # DEGREES, Three.js XYZ order: rot 0,yaw,pitch. +X forward:
+                                                       # rot 0, yawTo(dx,dz), pitchTo(dx,dy,dz) maps local +X onto normalize(dx,dy,dz)
+    mixAngle(a,b,t)                                    # shortest-path angular lerp (wrapDeg both)
+    wrapDeg(deg)                                       # -> [-180,180)
+  EASING & PERIODIC WAVES:
+    easeIn(t) easeOut(t) easeInOut(t)                  # quadratic
+    remap(x,in0,in1,out0,out1)                         # in0==in1 -> DslError
+    tri(t) pingpong(t,len)                             # pingpong len<=0 -> DslError
+    step(edge,x) pulse(a,b,x)
+  DETERMINISTIC HASH / NOISE (integer hash, NO Math.random):
+    hash(seed,idx) -> [0,1)   noise1(x) -> [-1,1]   noise3(x,y,z) -> [-1,1]
 
 B3D v3: PURE USER MATH FUNCTIONS (fn)
   fn name(p1, p2 = expr, ...) = expr                 # short form
@@ -31,9 +52,9 @@ B3D v3: PURE USER MATH FUNCTIONS (fn)
     caller scope is used only to evaluate argument expressions at the call site.
   - optional defaults are evaluated left->right when an arg is omitted, in scope = module-level lets + EARLIER params.
   - recursion allowed but bounded MAX_FN_DEPTH=32. return value is finite-checked (evalFinite). no eval / new Function.
+  - NOTE: node.prop (node geometry) can NEVER be read inside fn (pure); read it in assert. e.g. assert f(crystal.width).
   e.g. fn square(x) = x*x
        fn clampRamp(t, lo=0, hi=1) { let c = clamp(t,lo,hi) return c*c*(3-2*c) }
-       at:cos(a)*square(0.5),0,sin(a)*square(0.5)
 
 MATERIALS (B3D v3: + opacity / emissive / emissiveIntensity)
   mat <name> color:#hex roughness:0..1 metalness:0..1 opacity:0..1 emissive:#hex emissiveIntensity:0..10
@@ -113,42 +134,111 @@ B3D v2: PARAMETRIC struct TEMPLATES (reusable geometry; no manual coordinate gue
   Name(param:expr, param2=expr, ...)             # named args; canonical ':' or alias '='; can't mix after named
   Name(..., name:ident)                          # optional instance name (defaults to struct name) for inspection + nodeRefs
   - body supports let, if/else, for, mat/material, primitives, lathe/extrude/profile, tube, nested struct calls, child groups,
-    transforms, mesh modifiers, anchor + verifiers; child scope; material/let don't leak. name param is reserved.
+    transforms, mesh modifiers, anchor + verifiers + link/link_span; child scope; material/let don't leak. name param is reserved.
   - after instantiation, at, rot, scale, mirror, array, radial apply to the returned group (vertex modifiers do NOT).
   - recursion guard MAX_CALL_DEPTH=16 -> DslError with line/col. struct name cannot collide with fn name.
 
-B3D v3: ANCHORS (invisible named reference points; 0 triangles; non-rendering; nest in struct/group/scene)
-  anchor <name> at:x,y,z     # invisible named 3D reference on current node in LOCAL space (before at/rot/scale)
+B3D v3: ANCHORS + B3D v4 ORIENTED ANCHORS (invisible named reference points; 0 triangles; non-rendering; nest in struct/group/scene)
+  anchor <name> at:x,y,z [dir:nx,ny,nz] [up:ux,uy,uz]   # invisible named 3D reference on current node in LOCAL space (before at/rot/scale)
+  - B3D v4 ORIENTED: optional dir + up direction vectors in node-local space. Defaults dir:0,1,0 up:0,0,1.
+    REJECT zero-length dir/up with DslError. dir/up transform cleanly with at, rot, scale (incl. non-uniform), mirror, array, radial,
+    and struct/group parent matrices, using the upper 3x3 normal/rotation transform, normalized. at uses full matrix4.
   - world position transforms accurately with at, rot, scale, mirror, array, radial, and struct nesting.
   - when a node is named (name:ident, group <name>, structCall name:/default name), it registers in a scoped nodeRefs map.
   - node.anchor resolves (node + anchor). node alone = world bbox center. node.a.b, struct child anchors step.post.top,
     and flattened step.post_top work. registered inside for loops on the CURRENT iteration.
-  - PLACE anchorS on PHYSICAL MESH EDGES (real contact surfaces: seat tops, tread edges, rail ends, flush faces, ground-contact feet)
-    so the verifiers below catch blind math bugs.
+  - PLACE anchors on PHYSICAL MESH EDGES (real contact surfaces) so verifiers + link/link_span catch blind math bugs.
 
-B3D v3: DEDICATED SPATIAL VERIFIERS (non-destructive contracts; 0 triangles; nest in struct/group/scene scope)
+B3D v4: ACTIVE KINEMATIC ASSEMBLY (link / link_span) — NO manual world offsets or Euler angles between coupled parts!
+  link <sourceRef> to <targetRef> [align:none|opposite|parallel]    # default align:none
+  - <sourceRef>: node.anchor | node.child.anchor (or bare node = implicit origin anchor dir:0,1,0 up:0,0,1).
+    <targetRef>: node.anchor | node.child.anchor | at:x,y,z (+ bare node; at literal uses default orientation).
+  - align:none (default): pure RIGID TRANSLATION so source anchor world pos == target anchor world pos (dist==0; no rotation).
+  - align:opposite: minimal quaternion rotates source owner around its anchor so source.dir == -target.dir (aligns up if needed),
+    then translates so anchor points coincide (dist==0).
+  - align:parallel: source.dir == +target.dir, then translates so anchor points coincide (dist==0).
+  - CRITICAL SUBTREE RULE: if <sourceRef> is a nested path like lantern.cap.top_socket, link transforms the OUTERMOST NAMED
+    OWNER NODE IN THE CURRENT SCOPE (lantern), NOT the inner child cap. The inner child keeps its local transform and stays
+    ATTACHED; it is NOT detached. (So link lantern.cap.top_socket to X moves the whole lantern.)
+  - world-space rigid transform converted back to parent space; no re-parenting.
+  link_span <barNode> from <refA> to <refB> [axis:x|y|z]     # default axis:y (cylinders/cones); explicit axis for boxes
+  - <refA>/<refB>: node.anchor | node.child.anchor | at:x,y,z. Auto-centers bar at (A+B)/2 (accounting for non-centered local
+    bbox: pos = mid - R'*(s'*localCenter)), orients local axis onto normalize(B-A) via minimal quaternion (NO manual yaw/pitch!),
+    scales the axial dimension to ||B-A||. Rejects zero-length span ||B-A|| < 1e-6 with DslError. Bar node must not be refA/refB owner.
+
+B3D v4: 4-PHASE DAG EXECUTION PIPELINE (zero cycles / over-constraints)
+  Phase 1 interpret DSL + build geometry/anchors; capture concrete SceneNode refs at every link / link_span / verify_* / node-prop
+    assert call site, per-iteration inside for loops (no global re-lookup).
+  Phase 2 DAG assembly solver: directed graph (targetOwner -> sourceOwner for link; ownerA/ownerB -> barNode for link_span);
+    TOPOLOGICAL sort. CYCLE (A -> B -> A) -> DslError with line/col. OVER-CONSTRAINT (same owner targeted by multiple links,
+    or link + link_span on same node) -> DslError. Apply in topo order; recompute world matrices; chained assemblies
+    (crown -> hang_rod -> lantern) propagate; an upstream move of 0.001 pulls downstream children.
+  Phase 3 contracts: run ALL assert + verify_* against FINAL settled world matrices (non-destructive).
+  Phase 4 output SceneNode[] / render / .GLB.
+
+B3D v3 + v4: DEDICATED SPATIAL / COHERENCE VERIFIERS (non-destructive contracts; 0 triangles; nest in struct/group/scene scope; scene keyword)
   assert <expr>                                   # fails if truthiness (evalExpr !== 0) is false
-  verify_touch <refA> <refB> [tol:expr]           # fails if 3D Euclidean distance > tol (default 0.02). ref = node.anchor | at:x,y,z | node (bbox center)
-  verify_seated <topNode> <baseNode> [tol:expr]   # fails if |top.worldMinY - base.worldMaxY| > tol (default 0.03) OR (X,Z) world bboxes don't overlap
-  verify_grounded <node> [tol:expr]               # fails if |node.worldMinY| > tol (default 0.03)
-  verify_apart <nodeA> <nodeB> [min:expr]         # fails if signed separation/clearance between world bboxes < min (default 0.0; negative min allows slight contact; catches buried/interpenetrating)
-  - at:x,y,z literal point refs allowed. numeric tol/min exprs.
-  - evaluated after the full scene + parent transforms settle (two-phase); concrete node references captured per statement/iteration
+  verify_touch <refA> <refB> [tol:expr]           # 3D Euclidean distance <= tol (default 0.02). ref = node.anchor | at:x,y,z | node (bbox center)
+  verify_seated <topNode> <baseNode> [tol:expr]   # |top.worldMinY - base.worldMaxY| <= tol (default 0.03) AND XZ overlap
+  verify_grounded <node> [tol:expr]               # |node.worldMinY| <= tol (default 0.03)
+  verify_apart <nodeA> <nodeB> [min:expr]         # AABB signed separation/clearance >= min (default 0; B3D v3)
+  B3D v4 COHERENCE VERIFIERS:
+  verify_manifold <node>                          # zero NaN verts + zero degenerate tris (area<1e-10) + CLOSED watertight (every
+                                                  # undirected edge shared by 2 faces, 1e-5 quantized positions; skips collapsed
+                                                  # pole tris e.g. LatheGeometry poles; rejects 0 valid tris) + POSITIVE signed
+                                                  # tetrahedron volume V>0 (catches inverted/inside-out lathe; paper-thin culled walls)
+  verify_connected <groupOrScene> [tol:n]         # physical connectivity across meshes; scene keyword; default tol:0.03; connected if
+                                                  # world AABBs / surfaces touch within tol OR linked via link/link_span; BFS from lowest/
+                                                  # grounded root mesh(es); FAILS listing disconnected floating meshes
+  verify_mesh_apart <nodeA> <nodeB> [min:n]       # EXACT surface-to-surface min distance (NOT AABB-only!); AABB pre-cull + vertex/triangle
+                                                  # + triangle-triangle intersection; passed = !intersects && dist>=min (default 0);
+                                                  # passes concentric non-touching rings/ribs; catches actual intersection; <5ms typical
+  verify_inside <innerNode> <outerNode> [margin:n]# every world vertex of inner STRICTLY inside closed outer (3D ray-casting parity) AND
+                                                  # >= margin from inner walls (default 0.01); FAILS if outer not closed/manifold
+  verify_symmetric <nodeOrGroup> axis:x|y|z [tol:n]# reflect world verts across local symmetry plane axis=0 (or world origin 0 at top
+                                                  # level / scene); nearest mirrored vert within tol (default 0.01); O(N) spatial hash
+  verify_upright <node> [maxTilt:deg]             # angle between node world +Y and world +Y <= maxTilt (default 1.0 deg)
+  verify_no_duplicates <groupOrScene> [tol:n]     # scene keyword; FAILS on stacked duplicate meshes (matching world center,
+                                                  # dimensions, tri count within tol default 0.01; catches for i in 0..=N or mirror on 0)
+  - at:x,y,z literal point refs allowed on verify_touch/verify_*. numeric tol/min/margin/maxTilt exprs.
+  - evaluated in PHASE 3 after full scene + parent transforms + link/link_span settle; concrete node refs captured per statement/iteration
     (so reusing name:x inside for verifies every iteration independently). NO trait/impl.
   - BROWSER: NOT fatal; scene renders normally; failed contracts shown in a non-blocking contract/warning banner.
   - CLI: npm run inspect -- <file.b3d> prints contracts: P passed, F failed, lists every failed verifier with measured values + line,
-    and exits with code 1 when F > 0.
+    and exits with code 1 when F > 0 or on any DslError. NEW kinds are reported cleanly.
+
+B3D v4: READ-ONLY NODE GEOMETRY PROPERTIES IN assert (Phase-3; world-space; subtree-inclusive)
+  node.minX node.maxX node.minY node.maxY node.minZ node.maxZ   # world AABB
+  node.width node.height node.depth                             # maxX-minX / maxY-minY / maxZ-minZ
+  node.cx node.cy node.cz                                       # world AABB center
+  node.tris                                                     # triangle count (subtree)
+  e.g. assert crystal.width < glass_bell.width * 0.6   node.child.prop supported (e.g. lantern.cap.width).
+  - PHASE-3 ONLY: concrete scene node captured at assert call site (per for iteration); read-only.
+  - USING node.prop in Phase-1 let / for / primitive params / sculpt / anchor / mat / fn / point blocks -> clear DslError.
+  - node props read FINAL world matrices produced by Phase-2 assembly (link/link_span applied first).
 
 B3D v3 SAFETY CAPS (DslError before allocation; live 150ms debounce safe)
   MAX_LOOP_ITERS=256 per for; MAX_SCENE_NODES=1000 total; MAX_TOTAL_TRIS=300000 total; MAX_TRIS_PER_NODE=150000;
   MAX_CALL_DEPTH=16; MAX_FN_DEPTH=32; segment counts bounded; subdivide 1..3; tube degenerate-guard (>=2 distinct pts, non-zero length).
+  B3D v4: zero-length anchor dir/up -> DslError; link_span len<1e-6 -> DslError; assembly cycle/over-constraint -> DslError;
+    ln/log10 x<=0 -> DslError; remap in0==in1 -> DslError; pingpong len<=0 -> DslError.
   (note: mirror x/array/radial/transforms go on their own line after the node.)
 
 CLI INSPECTOR
   npm run inspect -- <file.b3d>   # prints totals (nodes/verts/tris, any DslError), world-space bbox for each named node/group,
                                   # warns if any node drops below y=0 or any sculpt moved 0 vertices (out of range),
                                   # prints contracts: P passed, F failed + failed verifiers; exit 1 on DslError or F>0
-  RECOMMENDED: place anchors on physical mesh edges and run \npm run inspect\ to catch ALL contract failures automatically.
+  RECOMMENDED: place anchors on physical mesh edges + use link/link_span instead of hardcoded global offsets,
+    add verify_manifold / verify_connected / verify_mesh_apart / verify_inside / verify_symmetric / verify_upright / verify_no_duplicates,
+    and run \npm run inspect\ to catch ALL contract failures automatically.
+  EXAMPLE v4 assembly (no manual offsets/Euler):
+    struct Hook() { cylinder radius:0.02 height:0.1 name:body  anchor tip at:0,0.05,0 dir:0,1,0 }
+    struct Ball() { sphere radius:0.06 name:ball  anchor seat at:0,0.06,0 dir:0,1,0 }
+    Hook(name:hook)
+    Ball(name:ball)
+    link hook.tip to ball.seat align:opposite          # snap hook onto ball; no world math
+    # or a strut: cylinder name:rod radius:0.01 height:1
+    #            link_span rod from hook.body at:0,0,0 to ball.ball.at...   (auto mid + quat + axial scale)
 
 ERRORS: syntax/semantic errors carry exact 1-based line + col. Output valid B3D only.
 `;

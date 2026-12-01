@@ -1,11 +1,12 @@
 /**
- * B3D v3 CLI Geometry Inspector.
+ * B3D v4 CLI Geometry Inspector.
  *   npm run inspect -- <file.b3d>
  *
  * Parses + interprets a `.b3d` file and prints totals (nodes/verts/tris),
  * world-space bounding box for each named node/group, any DslError, warnings
  * (node drops below y=0, or a `sculpt` command moved 0 vertices / out of range),
- * and B3D v3 geometric contracts (`assert` + `verify_*`) as
+ * and B3D v3 + v4 geometric contracts (`assert` + `verify_*`, including the 4-phase
+ * DAG-assembly `link`/`link_span` then contract phase) as
  * `contracts: P passed, F failed` with every failed verifier + measured values + line.
  * Exit code 1 on any DslError OR any failed contract (F > 0).
  */
@@ -101,7 +102,7 @@ function main(): void {
       console.log('warnings: (none)');
     }
 
-    // ---------------- B3D v3 geometric contracts ----------------
+    // ---------------- B3D v3 + v4 geometric contracts (Phase 3 on settled world matrices) ----------------
     const passed = contracts.filter((c) => c.passed).length;
     const failed = contracts.length - passed;
     console.log(`contracts: ${passed} passed, ${failed} failed`);
