@@ -25,6 +25,12 @@ export const NODE_PROPS: ReadonlySet<string> = new Set<NodeProp>([
 /** `node.prop` reference; `node` (concrete scene node) captured in Phase 1, read in Phase 3. */
 export type NodePropRef = { kind: 'nodeProp'; path: string[]; prop: NodeProp; line: number; col?: number; node?: unknown };
 
+/** B3D v5 first-class type annotation names. */
+export type DslType = 'int' | 'float' | 'vec3' | 'list';
+
+/** B3D v5 vec3 member access. Disjoint from `NodeProp`. */
+export type Vec3Member = 'x' | 'y' | 'z';
+
 export type Expr =
   | { kind: 'num'; value: number }
   | { kind: 'var'; name: string; line: number; col?: number }
@@ -33,7 +39,13 @@ export type Expr =
   /** Built-in math call (closed allowlist; resolved in expr.ts, never struct calls). */
   | { kind: 'call'; name: string; args: Expr[]; line: number; col?: number }
   /** B3D v4 `node.prop` read-only world-space geometry (only valid in Phase-3 `assert`). */
-  | NodePropRef;
+  | NodePropRef
+  /** B3D v5 list literal `[e1, e2, ...]` / `[]`. */
+  | { kind: 'list'; items: Expr[]; line: number; col?: number }
+  /** B3D v5 indexing `expr[intIdx]`. */
+  | { kind: 'index'; obj: Expr; index: Expr; line: number; col?: number }
+  /** B3D v5 vec3 member access `.x` / `.y` / `.z`. */
+  | { kind: 'member'; obj: Expr; prop: Vec3Member; line: number; col?: number };
 
 export type ParamValue =
   | { kind: 'expr'; expr: Expr }
@@ -50,7 +62,9 @@ export interface Param {
 
 /** B3D v3 pure-function body statement (subset; no scene access). */
 export type FnStmt =
-  | { kind: 'let'; name: string; expr: Expr; line: number; col?: number }
+  | { kind: 'let'; name: string; expr: Expr; type?: DslType; line: number; col?: number }
+  /** B3D v5 `push listIdent expr`; mutates the list variable in current scope; `fn`-pure. */
+  | { kind: 'push'; name: string; expr: Expr; line: number; col: number }
   /** `if cond { ... } else if ... else { ... }`. */
   | { kind: 'if'; cond: Expr; then: FnStmt[]; else?: FnStmt[]; line: number; col: number }
   /** bounded `for ident in start..end [step expr] { ... }` / `..=`. */
@@ -66,6 +80,8 @@ export interface FnDef {
   name: string;
   params: StructParam[];
   body: FnStmt[];
+  /** B3D v5 optional return type `: int | : float | : vec3 | : list`. */
+  returnType?: DslType;
   line: number;
   col: number;
 }
@@ -73,7 +89,9 @@ export interface FnDef {
 /** B3D v3 point-collector statement inside lathe/extrude/tube point blocks. */
 export type PointStmt =
   | { kind: 'point'; coords: Expr[]; line: number; col: number }
-  | { kind: 'let'; name: string; expr: Expr; line: number; col?: number }
+  | { kind: 'let'; name: string; expr: Expr; type?: DslType; line: number; col?: number }
+  /** B3D v5 `push listIdent expr`. */
+  | { kind: 'push'; name: string; expr: Expr; line: number; col: number }
   | { kind: 'if'; cond: Expr; then: PointStmt[]; else?: PointStmt[]; line: number; col: number }
   | {
       kind: 'for'; name: string; start: Expr; end: Expr; step?: Expr; inclusive: boolean;
@@ -90,7 +108,9 @@ export type VerifyRef =
   /** named node / `node.anchor` / `node.a.b` chain resolved in scoped nodeRefs. */
   | { kind: 'node'; path: string[]; line: number; col: number }
   /** B3D v4 `scene` keyword: whole-scene reference (verify_connected / verify_no_duplicates / verify_symmetric). */
-  | { kind: 'scene'; line: number; col: number };
+  | { kind: 'scene'; line: number; col: number }
+  /** B3D v5 `ground(x, z)` world point `(x, 0, z)`. */
+  | { kind: 'ground'; x: Expr; z: Expr; line: number; col: number };
 
 /** B3D v3 verifier kinds. */
 export type ContractKind =
@@ -121,6 +141,8 @@ export interface StructParam {
   name: string;
   /** optional default expression (`param = expr`), evaluated with caller vars + earlier params in scope. */
   default?: Expr;
+  /** B3D v5 optional type annotation `: int | : float | : vec3 | : list`. */
+  type?: DslType;
   line: number;
   col: number;
 }
@@ -132,7 +154,9 @@ export type CallArg =
   | { kind: 'named'; name: string; expr: Expr; line: number; col: number };
 
 export type Statement =
-  | { kind: 'let'; name: string; expr: Expr; line: number; col?: number }
+  | { kind: 'let'; name: string; expr: Expr; type?: DslType; line: number; col?: number }
+  /** B3D v5 `push listIdent expr`; mutates the list variable in current scope. */
+  | { kind: 'push'; name: string; expr: Expr; line: number; col: number }
   | { kind: 'mat'; name: string; params: Param[]; line: number; col?: number }
   | { kind: 'material'; name: string; line: number; col?: number }
   | { kind: 'group'; name?: string; body: Statement[]; line: number; col?: number }
@@ -196,4 +220,69 @@ export type Statement =
   /** `link <sourceRef> to <targetRef> [align:none|opposite|parallel]`. */
   | { kind: 'link'; source: VerifyRef; target: VerifyRef; align: LinkAlign; line: number; col: number }
   /** `link_span <barNode> from <refA> to <refB> [axis:x|y|z]`. */
-  | { kind: 'link_span'; bar: VerifyRef; a: VerifyRef; b: VerifyRef; axis: Axis; line: number; col: number };
+  | { kind: 'link_span'; bar: VerifyRef; a: VerifyRef; b: VerifyRef; axis: Axis; line: number; col: number }
+  // ---- B3D v5 ----
+  /** `create mesh|surface|loft ... { ... }`. */
+  | CreateStmt
+  /** `arch_span ... from <refA> to <refB>`. */
+  | ArchSpanStmt;
+
+/** B3D v5 `create` form. */
+export type CreateForm = 'mesh' | 'surface' | 'loft';
+
+/** B3D v5 statement inside a `create { ... }` block. */
+export type CreateStmtInner =
+  | { kind: 'let'; name: string; expr: Expr; type?: DslType; line: number; col?: number }
+  | { kind: 'if'; cond: Expr; then: CreateStmtInner[]; else?: CreateStmtInner[]; line: number; col: number }
+  | { kind: 'for'; name: string; start: Expr; end: Expr; step?: Expr; inclusive: boolean; body: CreateStmtInner[]; line: number; col: number }
+  | { kind: 'push'; name: string; expr: Expr; line: number; col: number }
+  /** `vert(x,y,z)` / `vert(vec3)` -> 0-based int vertex index. */
+  | { kind: 'vert'; coords: Expr[]; line: number; col: number }
+  /** `tri i0, i1, i2`. */
+  | { kind: 'tri'; i0: Expr; i1: Expr; i2: Expr; line: number; col: number }
+  /** `quad i0, i1, i2, i3`. */
+  | { kind: 'quad'; i0: Expr; i1: Expr; i2: Expr; i3: Expr; line: number; col: number }
+  /** `point vec3Expr` alias for surface return. */
+  | { kind: 'point'; coords: Expr[]; line: number; col: number }
+  /** `return vec3Expr`. */
+  | { kind: 'return'; expr: Expr; line: number; col: number }
+  /** `ring listOfVec3Expr`. */
+  | { kind: 'ring'; ring: Expr; line: number; col: number };
+
+export type CreateStmtInnerBlock = CreateStmtInner[];
+
+export type CreateShape = 'semicircle' | 'catenary' | 'parabola';
+
+export interface CreateStmt {
+  kind: 'create';
+  form: CreateForm;
+  /** `uSegs` (surface). */
+  uSegs?: Expr;
+  /** `vSegs` (surface). */
+  vSegs?: Expr;
+  uClosed?: boolean;
+  vClosed?: boolean;
+  capStart?: boolean;
+  capEnd?: boolean;
+  params: Param[];
+  block: CreateStmtInnerBlock;
+  line: number;
+  col: number;
+}
+
+/** B3D v5 `arch_span`. */
+export interface ArchSpanStmt {
+  kind: 'arch_span';
+  shape: CreateShape;
+  rise?: Expr;
+  radius: Expr;
+  segments: number;
+  radialSegments: number;
+  up?: [Expr, Expr, Expr];
+  pin: 'ground' | 'structure';
+  from: VerifyRef;
+  to: VerifyRef;
+  params: Param[];
+  line: number;
+  col: number;
+}

@@ -18,6 +18,8 @@ const HEXCOLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{
 const SYMBOLS = new Set([
   '{', '}', ',', ':', '+', '-', '*', '/', '(', ')', '=', '%',
   '!', '<', '>', '.',
+  // B3D v5: list literals `[...]` + indexing `expr[i]`
+  '[', ']',
 ]);
 
 // multi-character symbols, longest first. '&'/'|' single forms are rejected afterwards.

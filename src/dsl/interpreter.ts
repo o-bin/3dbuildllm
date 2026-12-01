@@ -5,11 +5,14 @@ import type {
 } from './ast';
 import { DslError } from './errors';
 import {
-  BUILTINS, evalExpr, evalFinite, truthy, boundedRange, MAX_LOOP_ITERS, MAX_FN_DEPTH,
-  type FnEnv,
+  BUILTINS, evalExpr, evalValue, evalFinite, truthy, boundedRange, MAX_LOOP_ITERS, MAX_FN_DEPTH,
+  applyType, cloneValue, pushInScope, asNumber, asInt, asVec3, asList, num as dnum,
+  type FnEnv, type DslValue,
 } from './expr';
 import { parse } from './parser';
 import { buildPrimitive, type PrimitiveParams } from '../geometry/build';
+import { buildSurfaceGeometry, buildLoftGeometry, geometryFromRaw, MAX_CREATE_VERTS, type Tri } from '../geometry/create';
+import type { CreateStmt, CreateStmtInner, ArchSpanStmt, CreateShape } from './ast';
 import { buildTube, type TubeParams } from '../geometry/tube';
 import {
   MAX_TRIS_PER_NODE,
@@ -92,7 +95,7 @@ export interface NodeRef { node: SceneNode; }
 export interface AnchorOrientation { dir: THREE.Vector3; up: THREE.Vector3; }
 
 interface Scope {
-  vars: Map<string, number>;
+  vars: Map<string, DslValue>;
   material: string;
   current: SceneNode[];
   /** B3D v3 scoped node references; child scopes chain to parent. */
@@ -145,7 +148,7 @@ interface PendingContract {
   col: number;
   // assert
   assertExpr?: Expr;
-  assertVars?: Map<string, number>;
+  assertVars?: Map<string, DslValue>;
   assertFnEnv?: FnEnv;
   // verify_touch
   a?: ResolvedRef;
@@ -203,6 +206,23 @@ export interface LinkRecord {
 
 interface StructDef { name: string; params: StructParam[]; body: Statement[]; line: number; col: number; }
 
+/** B3D v5 arch_span Phase-2 record. */
+export interface ArchRecord {
+  kind: 'arch_span';
+  node: SceneNode;
+  ownerA: LinkTarget;
+  ownerB: LinkTarget;
+  shape: CreateShape;
+  rise: number | undefined;
+  radius: number;
+  segments: number;
+  radialSegments: number;
+  up: THREE.Vector3;
+  pin: 'ground' | 'structure';
+  line: number;
+  col: number;
+}
+
 /** Parse + interpret B3D source into a SceneNode[] forest. Safe & deterministic. */
 export function interpretSource(source: string): SceneNode[] {
   return interpret(source).nodes;
@@ -239,6 +259,8 @@ export class Interpreter {
   // ---------------- B3D v4 4-phase pipeline ----------------
   /** Phase-1 captured active-assembly constraints. */
   readonly links: LinkRecord[] = [];
+  /** B3D v5 Phase-1 captured arch_span records (applied Phase-2 after links). */
+  readonly archs: ArchRecord[] = [];
   /** Phase-2 derived mesh-level adjacency (owner meshes connected by link/link_span). */
   readonly linkedPairs: Array<[SceneNode, SceneNode]> = [];
   private linksApplied = false;
@@ -259,10 +281,11 @@ export class Interpreter {
     this.pending.length = 0;
     this.contracts.length = 0;
     this.links.length = 0;
+    this.archs.length = 0;
     this.linkedPairs.length = 0;
     this.linksApplied = false;
 
-    const rootVars = new Map<string, number>();
+    const rootVars = new Map<string, DslValue>();
     const fnEnv: FnEnv = { fns: this.fns, moduleLets: rootVars };
     const scope = this.makeScope(undefined, 'default', fnEnv);
     scope.vars = rootVars; // module-level lets live in root scope vars
@@ -289,7 +312,10 @@ export class Interpreter {
     this.linksApplied = true;
     setParents(roots, undefined);
     const records = this.links;
-    if (records.length === 0) return;
+    if (records.length === 0) {
+      for (const rec of this.archs) this.applyArchSpan(rec);   // B3D v5 archs even without links
+      return;
+    }
 
     const ownerOf = (rec: LinkRecord): SceneNode => (rec.kind === 'link' ? rec.source! : rec.bar!);
 
@@ -358,6 +384,8 @@ export class Interpreter {
       if (rec.kind === 'link') this.applyLink(rec);
       else this.applyLinkSpan(rec);
     }
+    // B3D v5 arch_span: depends on ownerA/ownerB; runs AFTER link/link_span settle upstream nodes.
+    for (const rec of this.archs) this.applyArchSpan(rec);
   }
 
   private applyLink(rec: LinkRecord): void {
@@ -457,6 +485,7 @@ export class Interpreter {
   private resolveLinkSource(ref: VerifyRef, scope: Scope, line: number): { source: SceneNode; sourceAnchorNode: SceneNode; sourceAnchor: string } {
     if (ref.kind === 'at') throw new DslError(`link source must be a named node or node.anchor, not 'at:x,y,z'`, ref.line, ref.col, 'semantic');
     if (ref.kind === 'scene') throw new DslError(`link source cannot be 'scene'`, ref.line, ref.col, 'semantic');
+    if (ref.kind === 'ground') throw new DslError(`link source cannot be 'ground(...)'`, ref.line, ref.col, 'semantic');
     const path = ref.path;
     const owner = findNode(scope, path[0]!);
     if (!owner) throw new DslError(`link source references unknown node '${path[0]}'`, ref.line, ref.col, 'semantic');
@@ -474,6 +503,10 @@ export class Interpreter {
       const x = this.ef(ref.x, scope, line); const y = this.ef(ref.y, scope, line); const z = this.ef(ref.z, scope, line);
       return { owner: null, anchorNode: null, anchor: '', point: new THREE.Vector3(x, y, z) };
     }
+    if (ref.kind === 'ground') {
+      const x = this.ef(ref.x, scope, line); const z = this.ef(ref.z, scope, line);
+      return { owner: null, anchorNode: null, anchor: '', point: new THREE.Vector3(x, 0, z) };
+    }
     if (ref.kind === 'scene') throw new DslError(`link target cannot be 'scene'`, ref.line, ref.col, 'semantic');
     const path = ref.path;
     const owner = findNode(scope, path[0]!) ?? null;
@@ -489,6 +522,7 @@ export class Interpreter {
   private resolveLinkBar(ref: VerifyRef, scope: Scope, line: number): SceneNode {
     if (ref.kind === 'at') throw new DslError(`link_span bar must be a named node`, ref.line, ref.col, 'semantic');
     if (ref.kind === 'scene') throw new DslError(`link_span bar cannot be 'scene'`, ref.line, ref.col, 'semantic');
+    if (ref.kind === 'ground') throw new DslError(`link_span bar cannot be 'ground(...)'`, ref.line, ref.col, 'semantic');
     const chain = resolveChain(ref.path, scope, line);
     const node = chain.type === 'anchor' || chain.type === 'node' ? chain.node : (findNode(scope, ref.path[0]!) ?? null);
     if (!node) throw new DslError(`link_span references unknown bar node '${ref.path[0]}'`, ref.line, ref.col, 'semantic');
@@ -497,7 +531,7 @@ export class Interpreter {
 
   private makeScope(parent: Scope | undefined, material: string, fnEnv: FnEnv): Scope {
     const s: Scope = {
-      vars: new Map(parent ? parent.vars : undefined),
+      vars: new Map<string, DslValue>(parent ? parent.vars : undefined),
       material,
       current: [],
       nodeRefs: new Map(),
@@ -519,8 +553,15 @@ export class Interpreter {
     switch (st.kind) {
       case 'struct': return; // hoisted; no node
       case 'fn': return;     // hoisted; no node
+      // B3D v5 `push listIdent expr`
+      case 'push': { pushInScope(scope.vars, st.name, evalValue(st.expr, scope.vars, scope.fnEnv), st.line); return; }
+      // B3D v5 `create mesh|surface|loft`
+      case 'create': { this.runCreate(st, scope, output); return; }
+      // B3D v5 `arch_span`
+      case 'arch_span': { this.runArchSpan(st, scope, output); return; }
       case 'let': {
-        scope.vars.set(st.name, this.ef(st.expr, scope, st.line));
+        const v = evalValue(st.expr, scope.vars, scope.fnEnv);
+        scope.vars.set(st.name, cloneValue(applyType(st.type, v, `let ${st.name}`, st.line)));
         return;
       }
       case 'if': {
@@ -740,6 +781,147 @@ export class Interpreter {
     }
   }
 
+  // ---------------- B3D v5 create mesh|surface|loft ----------------
+
+// (block execution implemented as module-level helpers below the class)
+
+  private runCreate(st: CreateStmt, scope: Scope, output: SceneNode[]): void {
+    const line = st.line;
+    const params = st.params;
+    // check inline material keys
+    for (const p of params) if (!MAT_KEYS.has(p.key) && !COMMON_KEYS.has(p.key) && !V5_CREATE_KEYS.has(p.key)) throw new DslError(`unknown parameter '${p.key}' for 'create'`, line, 1, 'semantic');
+    let geometry: THREE.BufferGeometry;
+    if (st.form === 'mesh') {
+      geometry = this.runCreateMesh(st, scope);
+    } else if (st.form === 'surface') {
+      geometry = this.runCreateSurface(st, scope);
+    } else {
+      geometry = this.runCreateLoft(st, scope);
+    }
+    const name = nameParam(params, scope);
+    this.checkTotals(1, triangleCount(geometry), line);
+    if (triangleCount(geometry) > MAX_TRIS_PER_NODE) { geometry.dispose(); throw new DslError(`node exceeds triangle cap (${MAX_TRIS_PER_NODE})`, line, 1, 'semantic'); }
+    const node: MeshNode = {
+      kind: 'mesh', geometry, matrix: new THREE.Matrix4(),
+      material: this.materialFor(scope.material, params.filter((p) => !V5_CREATE_KEYS.has(p.key)), scope, line),
+      anchors: new Map(), anchorOrient: new Map(),
+      ...(name === undefined ? {} : { name }),
+    };
+    output.push(node);
+    this.nodeCount++; this.totalTris += triangleCount(geometry);
+    scope.current = [node];
+    if (name !== undefined) registerNode(scope, name, node);
+  }
+
+  private runCreateMesh(st: CreateStmt, scope: Scope): THREE.BufferGeometry {
+    const line = st.line;
+    const verts: number[] = [];
+    const tris: Tri[] = [];
+    const child = this.makeScope(scope, scope.material, scope.fnEnv);
+    const acc = { verts, tris, child };
+    execCreateBlock(st.block, acc, this, line);
+    if (verts.length / 3 > MAX_CREATE_VERTS) throw new DslError(`create mesh exceeds MAX_CREATE_VERTS=${MAX_CREATE_VERTS}`, line, 1, 'semantic');
+    // precheck tris before building
+    if (tris.length > MAX_TRIS_PER_NODE) throw new DslError(`node exceeds triangle cap (${MAX_TRIS_PER_NODE})`, line, 1, 'semantic');
+    return geometryFromRaw(verts, tris, line);
+  }
+
+  private runCreateSurface(st: CreateStmt, scope: Scope): THREE.BufferGeometry {
+    const line = st.line;
+    const uSegs = st.uSegs ? this.ef(st.uSegs, scope, line) : 0;
+    const vSegs = st.vSegs ? this.ef(st.vSegs, scope, line) : 0;
+    const uN = Math.floor(uSegs); const vN = Math.floor(vSegs);
+    if (!(uN >= 1) || !(vN >= 1)) throw new DslError(`create surface uSegs/vSegs must be integers >= 1`, line, 1, 'semantic');
+    if (!Number.isInteger(uSegs) || !Number.isInteger(vSegs)) throw new DslError(`create surface uSegs/vSegs must be integers`, line, 1, 'semantic');
+    const uClosed = st.uClosed ?? false; const vClosed = st.vClosed ?? false;
+    const capStart = st.capStart ?? false; const capEnd = st.capEnd ?? false;
+    const nu = uClosed ? uN : uN + 1; const nv = vClosed ? vN : vN + 1;
+    if (nu * nv > MAX_CREATE_VERTS) throw new DslError(`create surface exceeds MAX_CREATE_VERTS=${MAX_CREATE_VERTS}`, line, 1, 'semantic');
+    // triangle estimate before allocation
+    const cells = (uClosed ? uN : uN) * (vClosed ? vN : vN) + (vClosed ? 0 : (nu)) + (capStart && !vClosed ? nu : 0) + (capEnd && !vClosed ? nu : 0);
+    this.precheckTris(Math.max(0, cells * 2), line);
+
+    const grid: number[][] = [];
+    for (let iv = 0; iv < nv; iv++) {
+      for (let iu = 0; iu < nu; iu++) {
+        const u = iu / uN; const v = iv / vN;
+        const child = this.makeScope(scope, scope.material, scope.fnEnv);
+        child.vars.set('iu', dnum(iu)); child.vars.set('iv', dnum(iv));
+        child.vars.set('u', dnum(u)); child.vars.set('v', dnum(v));
+        const p = evalSurfaceCell(st.block, child, line);
+        grid.push([p[0], p[1], p[2]]);
+      }
+    }
+    return buildSurfaceGeometry(grid, { uSegs: uN, vSegs: vN, uClosed, vClosed, capStart, capEnd, line });
+  }
+
+  private runCreateLoft(st: CreateStmt, scope: Scope): THREE.BufferGeometry {
+    const line = st.line;
+    const uClosed = st.uClosed ?? true; const capStart = st.capStart ?? false; const capEnd = st.capEnd ?? false;
+    const rings: number[][][] = [];
+    const child = this.makeScope(scope, scope.material, scope.fnEnv);
+    execLoftBlock(st.block, child, this, rings, line);
+    return buildLoftGeometry(rings, { uClosed, capStart, capEnd, line });
+  }
+
+  // ---------------- B3D v5 arch_span ----------------
+
+  private runArchSpan(st: ArchSpanStmt, scope: Scope, output: SceneNode[]): void {
+    const line = st.line; const col = st.col;
+    const ownerA = this.resolveLinkTarget(st.from, scope, line);
+    const ownerB = this.resolveLinkTarget(st.to, scope, line);
+    const rise = st.rise ? this.ef(st.rise, scope, line) : undefined;
+    const radius = this.ef(st.radius, scope, line);
+    const up = st.up ? vec3(st.up, scope, line) : new THREE.Vector3(0, 1, 0);
+    const segments = st.segments; const radialSegments = st.radialSegments;
+    const est = segments * radialSegments * 2;
+    this.precheckTris(est, line);
+    // placeholder geometry; rebuilt in Phase 2 after owners settle
+    const placeholder = new THREE.BufferGeometry();
+    placeholder.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 1, 0, 1, 0, 0], 3));
+    placeholder.setIndex([0, 1, 2]);
+    const name = nameParam(st.params, scope);
+    const node: MeshNode = {
+      kind: 'mesh', geometry: placeholder, matrix: new THREE.Matrix4(),
+      material: this.materialFor(scope.material, st.params.filter((p) => !V5_CREATE_KEYS.has(p.key)), scope, line),
+      anchors: new Map(), anchorOrient: new Map(),
+      ...(name === undefined ? {} : { name }),
+    };
+    output.push(node);
+    this.nodeCount++; this.totalTris += est; // reconciled in Phase 2
+    scope.current = [node];
+    if (name !== undefined) registerNode(scope, name, node);
+    this.archs.push({ kind: 'arch_span', node, ownerA, ownerB, shape: st.shape, rise, radius, segments, radialSegments, up, pin: st.pin, line, col });
+  }
+
+  /** Phase-2 apply arch_span after links settle. */
+  private applyArchSpan(rec: ArchRecord): void {
+    const A = targetPointWorld(rec.ownerA);
+    const B = targetPointWorld(rec.ownerB);
+    const d = B.clone().sub(A); const L = d.length();
+    if (!(L >= 1e-6)) throw new DslError(`arch_span chord ||B-A|| < 1e-6 (got ${L})`, rec.line, rec.col, 'semantic');
+    const up = rec.up;
+    if (!(up.lengthSq() > 1e-18)) throw new DslError(`arch_span 'up' has zero length`, rec.line, rec.col, 'semantic');
+    const Un = up.clone().normalize();
+    const fwd = d.clone().multiplyScalar(1 / L);
+    const crossFU = new THREE.Vector3().crossVectors(fwd, Un);
+    if (crossFU.length() < 1e-9) throw new DslError(`arch_span (B-A) is collinear with up`, rec.line, rec.col, 'semantic');
+    const eUp = Un.clone().sub(fwd.clone().multiplyScalar(Un.dot(fwd))).normalize();
+    const mid = A.clone().add(B).multiplyScalar(0.5);
+    const centerline = archCenterline(A, B, fwd, eUp, mid, L, rec);
+    // pinning
+    if (rec.pin === 'ground') {
+      if (Math.abs(A.y) > 0.02 || Math.abs(B.y) > 0.02) throw new DslError(`arch_span pin:ground requires both settled endpoints |y| <= 0.02 (got A.y=${A.y}, B.y=${B.y})`, rec.line, rec.col, 'semantic');
+    }
+    const geom = buildTube(centerline, { radius: rec.radius, radiusEnd: rec.radius, radialSegments: rec.radialSegments, tubularSegments: rec.segments, closed: false }, rec.line);
+    if (rec.node.kind === 'mesh') { const old = rec.node.geometry; rec.node.geometry = geom; old.dispose(); }
+    rec.node.matrix.identity(); // arch built in world space
+    // connectivity for verify_connected
+    this.recordLinked(rec.ownerA.owner, rec.node);
+    this.recordLinked(rec.ownerB.owner, rec.node);
+    if (rec.ownerA.owner && rec.ownerB.owner) this.recordLinked(rec.ownerA.owner, rec.ownerB.owner);
+  }
+
   // ---------------- B3D v2: for ----------------
   private runFor(st: Extract<Statement, { kind: 'for' }>, scope: Scope, output: SceneNode[]): void {
     const line = st.line; const col = st.col;
@@ -758,7 +940,7 @@ export class Interpreter {
         for (const v of values) {
           const child = this.makeScope(scope, scope.material, scope.fnEnv);
           child.current = saved.slice();      // pin active mesh across iterations
-          child.vars.set(st.name, v);
+          child.vars.set(st.name, dnum(v));
           this.runBlock(st.body, child, output); // classifier guarantees no output
         }
       } finally { scope.current = saved; }
@@ -771,7 +953,7 @@ export class Interpreter {
     for (const v of values) {
       const child = this.makeScope(scope, scope.material, scope.fnEnv);
       child.current = savedCurrent.slice();
-      child.vars.set(st.name, v);
+      child.vars.set(st.name, dnum(v));
       this.runBlock(st.body, child, output);
     }
     // Q4: after scene-spawning `for`, current = all nodes created across iterations ([] if 0)
@@ -788,7 +970,7 @@ export class Interpreter {
     }
 
     // evaluate explicit args in caller scope
-    const explicit = new Map<string, number>();
+    const explicit = new Map<string, DslValue>();
     let posIdx = 0; let sawNamed = false;
     for (const arg of st.args as CallArg[]) {
       if (arg.kind === 'pos') {
@@ -796,13 +978,13 @@ export class Interpreter {
         if (posIdx >= def.params.length) throw new DslError(`too many arguments for struct '${st.name}' (${def.params.length} params)`, line, col, 'semantic');
         const pname = def.params[posIdx]!.name;
         if (explicit.has(pname)) throw new DslError(`duplicate argument '${pname}' for struct '${st.name}'`, line, col, 'semantic');
-        explicit.set(pname, evalFinite(arg.expr, scope.vars, line, scope.fnEnv));
+        explicit.set(pname, evalValue(arg.expr, scope.vars, scope.fnEnv));
         posIdx++;
       } else {
         sawNamed = true;
         if (!def.params.some((p) => p.name === arg.name)) throw new DslError(`unknown parameter '${arg.name}' for struct '${st.name}'`, arg.line, arg.col, 'semantic');
         if (explicit.has(arg.name)) throw new DslError(`duplicate argument '${arg.name}' for struct '${st.name}'`, arg.line, arg.col, 'semantic');
-        explicit.set(arg.name, evalFinite(arg.expr, scope.vars, line, scope.fnEnv));
+        explicit.set(arg.name, evalValue(arg.expr, scope.vars, scope.fnEnv));
       }
     }
 
@@ -820,8 +1002,8 @@ export class Interpreter {
     const child = this.makeScope(scope, scope.material, scope.fnEnv);
     // bind params left-to-right; defaults see caller vars + earlier bound params
     for (const p of def.params) {
-      if (explicit.has(p.name)) { child.vars.set(p.name, explicit.get(p.name)!); continue; }
-      if (p.default !== undefined) { child.vars.set(p.name, evalFinite(p.default, child.vars, p.line, scope.fnEnv)); continue; }
+      if (explicit.has(p.name)) { child.vars.set(p.name, cloneValue(applyType(p.type, explicit.get(p.name)!, `struct '${st.name}' param '${p.name}'`, p.line))); continue; }
+      if (p.default !== undefined) { child.vars.set(p.name, cloneValue(applyType(p.type, evalValue(p.default, child.vars, scope.fnEnv), `struct '${st.name}' param '${p.name}'`, p.line))); continue; }
       throw new DslError(`missing required argument '${p.name}' for struct '${st.name}'`, line, col, 'semantic');
     }
 
@@ -1061,6 +1243,10 @@ export class Interpreter {
       const x = this.ef(ref.x, scope, line); const y = this.ef(ref.y, scope, line); const z = this.ef(ref.z, scope, line);
       return { type: 'point', point: new THREE.Vector3(x, y, z) };
     }
+    if (ref.kind === 'ground') {
+      const x = this.ef(ref.x, scope, line); const z = this.ef(ref.z, scope, line);
+      return { type: 'point', point: new THREE.Vector3(x, 0, z) };
+    }
     if (ref.kind !== 'node') return { type: 'scene' };
     return resolveChain(ref.path, scope, ref.line);
   }
@@ -1259,6 +1445,7 @@ export class Interpreter {
   }
 }
 
+const V5_CREATE_KEYS = new Set(['uSegs','vSegs','uClosed','vClosed','capStart','capEnd']);
 const MAT_KEYS = new Set(['color', 'roughness', 'metalness', 'material', 'opacity', 'emissive', 'emissiveIntensity']);
 const COMMON_KEYS = new Set(['color', 'roughness', 'metalness', 'material', 'name', 'opacity', 'emissive', 'emissiveIntensity']);
 const TUBE_KEYS = new Set(['radius', 'radiusEnd', 'radialSegments', 'tubularSegments', 'closed']);
@@ -1442,7 +1629,7 @@ export function collectPoints(block: PointBlock, scope: Scope, dims: number): nu
 }
 
 function cloneScopeForPoints(scope: Scope): Scope {
-  const s: Scope = { vars: new Map(scope.vars), material: scope.material, current: scope.current, nodeRefs: new Map(scope.nodeRefs), fnEnv: scope.fnEnv };
+  const s: Scope = { vars: new Map<string, DslValue>(scope.vars), material: scope.material, current: scope.current, nodeRefs: new Map(scope.nodeRefs), fnEnv: scope.fnEnv };
   return s;
 }
 
@@ -1458,7 +1645,8 @@ function runPointStmt(s: PointStmt, scope: Scope, out: number[][], dims: number)
       out.push(coords);
       return;
     }
-    case 'let': { scope.vars.set(s.name, evalFinite(s.expr, scope.vars, s.line, scope.fnEnv)); return; }
+    case 'let': { const v = evalValue(s.expr, scope.vars, scope.fnEnv); scope.vars.set(s.name, cloneValue(applyType(s.type, v, `let ${s.name}`, s.line))); return; }
+    case 'push': { pushInScope(scope.vars, s.name, evalValue(s.expr, scope.vars, scope.fnEnv), s.line); return; }
     case 'if': {
       if (truthy(evalExpr(s.cond, scope.vars, scope.fnEnv))) runPointBlock(s.then, scope, out, dims);
       else if (s.else) runPointBlock(s.else, scope, out, dims);
@@ -1472,8 +1660,8 @@ function runPointStmt(s: PointStmt, scope: Scope, out: number[][], dims: number)
       const savedHad = scope.vars.has(s.name); const saved = scope.vars.get(s.name);
       try {
         for (const v of values) {
-          const child: Scope = { vars: new Map(scope.vars), material: scope.material, current: scope.current, nodeRefs: scope.nodeRefs, fnEnv: scope.fnEnv };
-          child.vars.set(s.name, v);
+          const child: Scope = { vars: new Map<string, DslValue>(scope.vars), material: scope.material, current: scope.current, nodeRefs: scope.nodeRefs, fnEnv: scope.fnEnv };
+          child.vars.set(s.name, dnum(v));
           runPointBlock(s.body, child, out, dims);
         }
       } finally {
@@ -1872,6 +2060,43 @@ export { triangleCount };
 
 // ===================== B3D v4 helpers =====================
 
+// ---------------- B3D v5 arch_span centerline ----------------
+function archCenterline(A: THREE.Vector3, B: THREE.Vector3, fwd: THREE.Vector3, eUp: THREE.Vector3, mid: THREE.Vector3, L: number, rec: ArchRecord): THREE.Vector3[] {
+  const segments = rec.segments;
+  const riseFactor = rec.rise ?? 1;
+  const H = (L / 2) * riseFactor;                       // apex height
+  const out: THREE.Vector3[] = [];
+  const mk = (fwdOff: number, upOff: number, base: THREE.Vector3): THREE.Vector3 =>
+    base.clone().add(fwd.clone().multiplyScalar(fwdOff)).add(eUp.clone().multiplyScalar(upOff));
+
+  if (rec.shape === 'semicircle') {
+    // true circular arc. R=(L^2/4+H^2)/(2H); Cc=mid - eUp*(R-H); phiA<phiB; arc top.
+    if (H === 0) { /* flat chord */ for (let i = 0; i <= segments; i++) { const t = i / segments; out.push(A.clone().add(B.clone().sub(A).multiplyScalar(t))); } out[0]!.copy(A); out[segments]!.copy(B); return out; }
+    const R = (L * L / 4 + H * H) / (2 * H);
+    const Cc = mid.clone().sub(eUp.clone().multiplyScalar(R - H));
+    const c = L / 2;
+    const phiA = Math.atan2(0 - (H - R), -c);
+    const phiB = Math.atan2(0 - (H - R), c);
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments; const phi = phiA + (phiB - phiA) * t;
+      out.push(Cc.clone().add(fwd.clone().multiplyScalar(R * Math.cos(phi))).add(eUp.clone().multiplyScalar(R * Math.sin(phi))));
+    }
+  } else if (rec.shape === 'parabola') {
+    for (let i = 0; i <= segments; i++) { const t = i / segments; const s = 2 * t - 1; out.push(mk(0, H * (1 - s * s), A.clone().add(fwd.clone().multiplyScalar(t * L)))); }
+  } else {
+    // catenary
+    const denom = Math.cosh(1) - 1;
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments; const s = 2 * t - 1;
+      const up = H * (1 - (Math.cosh(s) - 1) / denom);
+      out.push(mid.clone().add(fwd.clone().multiplyScalar((L / 2) * s)).add(eUp.clone().multiplyScalar(up)));
+    }
+  }
+  // force exact pinned endpoints
+  out[0]!.copy(A); out[out.length - 1]!.copy(B);
+  return out;
+}
+
 function projectPerp(v: THREE.Vector3, axisUnit: THREE.Vector3): THREE.Vector3 {
   return v.clone().sub(axisUnit.clone().multiplyScalar(v.dot(axisUnit)));
 }
@@ -2039,6 +2264,10 @@ function rewriteNodeProps(e: Expr, scope: Scope, line: number): Expr {
       if (node) base.node = node;
       void line; return base;
     }
+    // B3D v5 total over new Expr kinds
+    case 'list': return { kind: 'list', items: e.items.map((a) => rewriteNodeProps(a, scope, line)), line: e.line, ...(e.col !== undefined ? { col: e.col } : {}) };
+    case 'index': return { kind: 'index', obj: rewriteNodeProps(e.obj, scope, line), index: rewriteNodeProps(e.index, scope, line), line: e.line, ...(e.col !== undefined ? { col: e.col } : {}) };
+    case 'member': return { kind: 'member', obj: rewriteNodeProps(e.obj, scope, line), prop: e.prop, line: e.line, ...(e.col !== undefined ? { col: e.col } : {}) };
   }
 }
 
@@ -2053,4 +2282,155 @@ function resolveNodePath(path: string[], scope: Scope): SceneNode | undefined {
   const cp = resolveChain(childPath, scope, 0);
   if (cp.type === 'anchor' || cp.type === 'node') return cp.node;
   return undefined;
+}
+
+// ===================== B3D v5 create-block execution (pure, no scene) =====================
+
+interface CreateAcc { verts: number[]; tris: Tri[]; child: Scope; }
+
+/** `vert(...)` append + return index. */
+function createVert(acc: CreateAcc, interp: Interpreter, coords: Expr[], line: number): number {
+  let cx: number; let cy: number; let cz: number;
+  if (coords.length === 1) {
+    // `vert(vec3expr)`
+    const vv = asVec3(evalValue(coords[0]!, acc.child.vars, acc.child.fnEnv), 'vert', line);
+    cx = vv[0]; cy = vv[1]; cz = vv[2];
+  } else {
+    const c = coords.map((e) => evalFinite(e, acc.child.vars, line, acc.child.fnEnv));
+    if (c.length !== 3) throw new DslError(`vert expects 3 components or vec3`, line, 1, 'semantic');
+    cx = c[0]!; cy = c[1]!; cz = c[2]!;
+  }
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) throw new DslError(`vert has non-finite coordinate`, line, 1, 'semantic');
+  const idx = acc.verts.length / 3;
+  if (idx + 1 > MAX_CREATE_VERTS) throw new DslError(`create mesh exceeds MAX_CREATE_VERTS=${MAX_CREATE_VERTS}`, line, 1, 'semantic');
+  acc.verts.push(cx, cy, cz);
+  void interp;
+  return idx;
+}
+
+function validateTriIndices(vertCount: number, ids: number[], line: number): void {
+  for (const i of ids) {
+    if (!Number.isInteger(i)) throw new DslError(`tri/quad index must be integer, got ${i}`, line, 1, 'semantic');
+    if (i < 0 || i >= vertCount) throw new DslError(`tri/quad index ${i} out of range [0, ${vertCount})`, line, 1, 'semantic');
+  }
+  if (new Set(ids).size !== ids.length) throw new DslError(`tri/quad indices must be distinct, got [${ids.join(',')}]`, line, 1, 'semantic');
+}
+
+function pushTriChecked(tris: Tri[], a: number, b: number, c: number, vertCount: number, line: number): void {
+  validateTriIndices(vertCount, [a, b, c], line);
+  if (tris.length + 1 > MAX_TRIS_PER_NODE) throw new DslError(`node exceeds triangle cap (${MAX_TRIS_PER_NODE})`, line, 1, 'semantic');
+  tris.push({ a, b, c });
+}
+
+function execCreateBlock(stmts: CreateStmtInner[], acc: CreateAcc, interp: Interpreter, line: number): void {
+  for (const s of stmts) execCreateStmt(s, acc, interp, line);
+}
+
+function execCreateStmt(s: CreateStmtInner, acc: CreateAcc, interp: Interpreter, line: number): void {
+  const scope = acc.child;
+  switch (s.kind) {
+    case 'let': {
+      // `let v0:int = vert(...)` -> create vert + bind index
+      if (s.expr.kind === 'call' && s.expr.name === 'vert') { const idx = createVert(acc, interp, s.expr.args, s.expr.line ?? s.line); scope.vars.set(s.name, cloneValue(applyType(s.type, dnum(idx), `let ${s.name}`, s.line))); return; }
+      const v = evalValue(s.expr, scope.vars, scope.fnEnv); scope.vars.set(s.name, cloneValue(applyType(s.type, v, `let ${s.name}`, s.line))); return;
+    }
+    case 'push': { pushInScope(scope.vars, s.name, evalValue(s.expr, scope.vars, scope.fnEnv), s.line); return; }
+    case 'if': { if (asNumber(evalValue(s.cond, scope.vars, scope.fnEnv)) !== 0) execCreateBlock(s.then, acc, interp, line); else if (s.else) execCreateBlock(s.else, acc, interp, line); return; }
+    case 'for': {
+      const start = asNumber(evalValue(s.start, scope.vars, scope.fnEnv)); const end = asNumber(evalValue(s.end, scope.vars, scope.fnEnv));
+      const step = s.step ? asNumber(evalValue(s.step, scope.vars, scope.fnEnv)) : 1;
+      const values = boundedRange(start, end, step, s.inclusive, s.line, s.col);
+      const had = scope.vars.has(s.name); const saved = scope.vars.get(s.name);
+      try { for (const v of values) { scope.vars.set(s.name, dnum(v)); execCreateBlock(s.body, acc, interp, line); } }
+      finally { if (had) scope.vars.set(s.name, saved!); else scope.vars.delete(s.name); }
+      return;
+    }
+    case 'vert': { createVert(acc, interp, s.coords, s.line); return; }
+    case 'tri': {
+      const i0 = asInt(evalValue(s.i0, scope.vars, scope.fnEnv), 'tri', s.line);
+      const i1 = asInt(evalValue(s.i1, scope.vars, scope.fnEnv), 'tri', s.line);
+      const i2 = asInt(evalValue(s.i2, scope.vars, scope.fnEnv), 'tri', s.line);
+      pushTriChecked(acc.tris, i0, i1, i2, acc.verts.length / 3, s.line); return;
+    }
+    case 'quad': {
+      const i0 = asInt(evalValue(s.i0, scope.vars, scope.fnEnv), 'quad', s.line);
+      const i1 = asInt(evalValue(s.i1, scope.vars, scope.fnEnv), 'quad', s.line);
+      const i2 = asInt(evalValue(s.i2, scope.vars, scope.fnEnv), 'quad', s.line);
+      const i3 = asInt(evalValue(s.i3, scope.vars, scope.fnEnv), 'quad', s.line);
+      const vc = acc.verts.length / 3;
+      // distinct per triangle + per quad
+      if (new Set([i0, i1, i2, i3]).size !== 4) throw new DslError(`quad indices must be distinct`, s.line, 1, 'semantic');
+      pushTriChecked(acc.tris, i0, i1, i2, vc, s.line); pushTriChecked(acc.tris, i0, i2, i3, vc, s.line); return;
+    }
+    case 'point': { /* surface `point vec3` alias handled in evalSurfaceCell; no-op in mesh */ return; }
+    case 'return': { throw new DslError(`return not valid in create mesh block`, s.line, 1, 'semantic'); }
+    case 'ring': { throw new DslError(`ring not valid in create mesh block`, s.line, 1, 'semantic'); }
+  }
+}
+
+class CreateReturn { constructor(public readonly value: readonly [number, number, number]) {} }
+
+/** `create surface` per-cell executor; ends with return vec3Expr or point vec3Expr. */
+function evalSurfaceCell(stmts: CreateStmtInner[], scope: Scope, line: number): readonly [number, number, number] {
+  try {
+    execSurface(stmts, scope, line);
+    throw new DslError(`create surface cell fell off end without 'return vec3Expr'`, line, 1, 'semantic');
+  } catch (sig) {
+    if (sig instanceof CreateReturn) return sig.value;
+    throw sig;
+  }
+}
+
+function execSurface(stmts: CreateStmtInner[], scope: Scope, line: number): void {
+  for (const s of stmts) {
+    switch (s.kind) {
+      case 'let': { const v = evalValue(s.expr, scope.vars, scope.fnEnv); scope.vars.set(s.name, cloneValue(applyType(s.type, v, `let ${s.name}`, s.line))); break; }
+      case 'push': { pushInScope(scope.vars, s.name, evalValue(s.expr, scope.vars, scope.fnEnv), s.line); break; }
+      case 'if': { if (asNumber(evalValue(s.cond, scope.vars, scope.fnEnv)) !== 0) execSurface(s.then, scope, line); else if (s.else) execSurface(s.else, scope, line); break; }
+      case 'for': {
+        const start = asNumber(evalValue(s.start, scope.vars, scope.fnEnv)); const end = asNumber(evalValue(s.end, scope.vars, scope.fnEnv));
+        const step = s.step ? asNumber(evalValue(s.step, scope.vars, scope.fnEnv)) : 1;
+        const values = boundedRange(start, end, step, s.inclusive, s.line, s.col);
+        const had = scope.vars.has(s.name); const saved = scope.vars.get(s.name);
+        try { for (const v of values) { scope.vars.set(s.name, dnum(v)); execSurface(s.body, scope, line); } }
+        finally { if (had) scope.vars.set(s.name, saved!); else scope.vars.delete(s.name); }
+        break;
+      }
+      case 'point': { // `point vec3Expr` alias for `return vec3Expr`
+        const vv = asVec3(evalValue({ kind: 'call', name: 'vec3', args: s.coords, line: s.line }, scope.vars, scope.fnEnv), 'create surface point', s.line);
+        throw new CreateReturn([vv[0], vv[1], vv[2]]);
+      }
+      case 'return': { const v = evalValue(s.expr, scope.vars, scope.fnEnv); const vv = asVec3(v, 'create surface return', s.line); throw new CreateReturn([vv[0], vv[1], vv[2]]); }
+      default: break;
+    }
+  }
+}
+
+// loft ring collector
+function execLoftBlock(stmts: CreateStmtInner[], scope: Scope, interp: Interpreter, rings: number[][][], line: number): void {
+  for (const s of stmts) {
+    switch (s.kind) {
+      case 'let': { const v = evalValue(s.expr, scope.vars, scope.fnEnv); scope.vars.set(s.name, cloneValue(applyType(s.type, v, `let ${s.name}`, s.line))); break; }
+      case 'push': { pushInScope(scope.vars, s.name, evalValue(s.expr, scope.vars, scope.fnEnv), s.line); break; }
+      case 'if': { if (asNumber(evalValue(s.cond, scope.vars, scope.fnEnv)) !== 0) execLoftBlock(s.then, scope, interp, rings, line); else if (s.else) execLoftBlock(s.else, scope, interp, rings, line); break; }
+      case 'for': {
+        const start = asNumber(evalValue(s.start, scope.vars, scope.fnEnv)); const end = asNumber(evalValue(s.end, scope.vars, scope.fnEnv));
+        const step = s.step ? asNumber(evalValue(s.step, scope.vars, scope.fnEnv)) : 1;
+        const values = boundedRange(start, end, step, s.inclusive, s.line, s.col);
+        const had = scope.vars.has(s.name); const saved = scope.vars.get(s.name);
+        try { for (const v of values) { scope.vars.set(s.name, dnum(v)); execLoftBlock(s.body, scope, interp, rings, line); } }
+        finally { if (had) scope.vars.set(s.name, saved!); else scope.vars.delete(s.name); }
+        break;
+      }
+      case 'ring': {
+        const v = evalValue(s.ring, scope.vars, scope.fnEnv);
+        const list = asList(v, 'ring', s.line);
+        const ring: number[][] = list.map((item, i) => { const vv = asVec3(item, `ring[${i}]`, s.line); return [vv[0], vv[1], vv[2]]; });
+        if (ring.length < 3) throw new DslError(`loft ring must have >= 3 points, got ${ring.length}`, s.line, 1, 'semantic');
+        if (rings.length > 0 && ring.length !== rings[0]!.length) throw new DslError(`loft ring has ${ring.length} points; expected ${rings[0]!.length}`, s.line, 1, 'semantic');
+        rings.push(ring); break;
+      }
+      default: break;
+    }
+  }
 }

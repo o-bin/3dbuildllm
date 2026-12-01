@@ -1,4 +1,4 @@
-import type { BinOp, Expr, FnDef, FnStmt, NodeProp, StructParam } from './ast';
+import type { BinOp, DslType, Expr, FnDef, FnStmt, NodeProp, StructParam, UnaryOp } from './ast';
 import { DslError } from './errors';
 import { hash as noiseHash, noise1, noise3 as noise3d } from '../geometry/noise';
 
@@ -14,8 +14,102 @@ export const CONSTS: Readonly<Record<string, number>> = {
 const DEG = Math.PI / 180;
 const RAD = 180 / Math.PI;
 
+// ===================== B3D v5: first-class DslValue =====================
+
 /** A builtin math function. `minArity`/`maxArity` (Infinity) bounds. */
 interface Builtin { minArity: number; maxArity: number; fn: (args: number[], line: number) => number; }
+
+/** B3D v5 maximum length of a list value. */
+export const MAX_LIST_LEN = 10_000;
+
+/**
+ * B3D v5 discriminated-union runtime value. `int`/`float` are both finite JS numbers;
+ * `int` requires `Number.isInteger`. `vec3` is a triple of finite numbers. `list` is
+ * an ordered array of `DslValue`. There is NO string/boolean variant and NO `any`.
+ */
+export type DslValue =
+  | { readonly kind: 'int'; readonly value: number }
+  | { readonly kind: 'float'; readonly value: number }
+  | { readonly kind: 'vec3'; readonly value: readonly [number, number, number] }
+  | { readonly kind: 'list'; readonly value: DslValue[] };
+
+export const DSL_TYPES: ReadonlySet<DslType> = new Set<DslType>(['int', 'float', 'vec3', 'list']);
+
+// ---- constructors ----
+export function toDsl(v: unknown, line = 0): DslValue {
+  if (v === undefined || v === null) throw new DslError(`unknown value`, line, 1, 'semantic');
+  if (typeof v === 'number') return num(v);
+  if (isDslValue(v)) return v;
+  throw new DslError(`unsupported value in scope`, line, 1, 'semantic');
+}
+export function isDslValue(v: unknown): v is DslValue {
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (typeof v !== 'object' || v === null) return false;
+  const o = v as { kind?: unknown; value?: unknown };
+  if (o.kind === 'int' || o.kind === 'float') return typeof o.value === 'number' && Number.isFinite(o.value);
+  if (o.kind === 'vec3') return Array.isArray(o.value) && o.value.length === 3 && (o.value as unknown[]).every((x) => typeof x === 'number' && Number.isFinite(x));
+  if (o.kind === 'list') return Array.isArray(o.value);
+  return false;
+}
+export function num(v: number): DslValue {
+  if (!Number.isFinite(v)) throw new DslError(`non-finite number`, 0, 1, 'semantic');
+  return Number.isInteger(v) ? { kind: 'int', value: v } : { kind: 'float', value: v };
+}
+export function vec3v(x: number, y: number, z: number): DslValue {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) throw new DslError(`vec3 has non-finite component`, 0, 1, 'semantic');
+  return { kind: 'vec3', value: [x, y, z] };
+}
+export function listv(items: DslValue[]): DslValue { return { kind: 'list', value: items }; }
+export const EMPTY_LIST: DslValue = { kind: 'list', value: [] };
+
+/** deep clone (lists cloned; fn purity + clone-on-bind). */
+export function cloneValue(v: DslValue): DslValue {
+  switch (v.kind) {
+    case 'int': case 'float': return v;
+    case 'vec3': return { kind: 'vec3', value: [v.value[0], v.value[1], v.value[2]] };
+    case 'list': return { kind: 'list', value: v.value.map(cloneValue) };
+  }
+}
+
+// ---- narrowing (no `any`) ----
+export function asNumber(v: DslValue, what = 'value', line = 0): number {
+  if (v.kind === 'int' || v.kind === 'float') return v.value;
+  throw new DslError(`expected number but got ${v.kind} for ${what}`, line, 1, 'semantic');
+}
+export function asInt(v: DslValue, what = 'value', line = 0): number {
+  const n = asNumber(v, what, line);
+  if (!Number.isInteger(n)) throw new DslError(`${what} must be integer, got ${n}`, line, 1, 'semantic');
+  return n;
+}
+export function asVec3(v: DslValue, what = 'value', line = 0): readonly [number, number, number] {
+  if (v.kind === 'vec3') return v.value;
+  throw new DslError(`expected vec3 but got ${v.kind} for ${what}`, line, 1, 'semantic');
+}
+export function asList(v: DslValue, what = 'value', line = 0): DslValue[] {
+  if (v.kind === 'list') return v.value;
+  throw new DslError(`expected list but got ${v.kind} for ${what}`, line, 1, 'semantic');
+}
+
+// ---- type annotation enforcement ----
+export function applyType(annot: DslType | undefined, value: DslValue, where: string, line: number): DslValue {
+  if (annot === undefined) return value;
+  switch (annot) {
+    case 'int':
+      if (value.kind !== 'int') throw new DslError(`${where}: expected int but got ${value.kind === 'float' ? `non-integer ${value.value}` : value.kind}`, line, 1, 'semantic');
+      return value;
+    case 'float':
+      if (value.kind !== 'int' && value.kind !== 'float') throw new DslError(`${where}: expected float but got ${value.kind}`, line, 1, 'semantic');
+      return { kind: 'float', value: value.value };
+    case 'vec3':
+      if (value.kind !== 'vec3') throw new DslError(`${where}: expected vec3 but got ${value.kind}`, line, 1, 'semantic');
+      return value;
+    case 'list':
+      if (value.kind !== 'list') throw new DslError(`${where}: expected list but got ${value.kind}`, line, 1, 'semantic');
+      return value;
+  }
+}
+
+// ---- scalar builtins (existing v1-v4 closed allowlist; unchanged math) ----
 
 function need(cond: boolean, msg: string, line: number): void {
   if (!cond) throw new DslError(msg, line, 1, 'semantic');
@@ -44,9 +138,10 @@ const fractN = (x: number): number => x - Math.floor(x);
 
 /**
  * Closed allowlist of builtin math functions (no `eval`, no `Function`, no user-defined
- * expression functions shadowing these). All trigonometry is in DEGREES, consistent with `rot`,
- * `deform bend`, `radial`, `lathe arc`, `torus arc`. B3D v3 user `fn`s can never collide with
- * these names.
+ * expression functions shadowing these). All trigonometry is in DEGREES. B3D v5 `vec3`,
+ * `vec3(s)`, `dot`, `cross`, `length`, `distance`, `normalize`, `len`, `int`, `float`, and
+ * scalar+vec3 `lerp`/`bezier2`/`bezier3`/`hermite`/`catmull` are handled in `evalValue`;
+ * those names are reserved here so user `fn`s cannot collide.
  */
 export const BUILTINS: Readonly<Record<string, Builtin>> = {
   // trig (degrees)
@@ -79,6 +174,7 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   floor: { minArity: 1, maxArity: 1, fn: (a) => Math.floor(a[0]!) },
   ceil: { minArity: 1, maxArity: 1, fn: (a) => Math.ceil(a[0]!) },
   round: { minArity: 1, maxArity: 1, fn: (a) => Math.round(a[0]!) },
+  // `lerp` also has scalar+vec3 overload dispatched in evalValue; scalar form kept here.
   lerp: { minArity: 3, maxArity: 3, fn: (a) => a[0]! + (a[1]! - a[0]!) * a[2]! },
   smoothstep: {
     minArity: 3, maxArity: 3,
@@ -91,9 +187,9 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   rad: { minArity: 1, maxArity: 1, fn: (a) => a[0]! * DEG },
   deg: { minArity: 1, maxArity: 1, fn: (a) => a[0]! * RAD },
 
-  // ===================== B3D v4: extended parametric math (closed allowlist, pure, deterministic) =====================
+  // ===================== B3D v4: extended parametric math =====================
 
-  // ---- parametric curves (scalar; apply per-component for vectors) ----
+  // ---- parametric curves (scalar; v5 adds per-component vec3 overload in evalValue) ----
   bezier2: { minArity: 4, maxArity: 4, fn: (a) => { const [p0, p1, p2, t] = [a[0]!, a[1]!, a[2]!, a[3]!]; const u = 1 - t; return u * u * p0 + 2 * u * t * p1 + t * t * p2; } },
   bezier3: { minArity: 5, maxArity: 5, fn: (a) => { const [p0, p1, p2, p3, t] = [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!]; const u = 1 - t; return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3; } },
   hermite: {
@@ -165,25 +261,33 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   hash: { minArity: 2, maxArity: 2, fn: (a) => noiseHash(a[0]!, a[1]!) }, // hash(seed, idx) -> [0,1)
   noise1: { minArity: 1, maxArity: 1, fn: (a) => noise1(a[0]!) },         // noise1(x) -> [-1,1]
   noise3: { minArity: 3, maxArity: 3, fn: (a) => noise3d(a[0]!, a[1]!, a[2]!) }, // noise3(x,y,z) -> [-1,1]
+
+  // ---- B3D v5 reserved names (handled in evalValue; cannot be shadowed by fn) ----
+  vec3: { minArity: 1, maxArity: 3, fn: () => 0 }, // dispatched in evalValue
+  dot: { minArity: 2, maxArity: 2, fn: () => 0 },  // dispatched in evalValue
+  cross: { minArity: 2, maxArity: 2, fn: () => 0 },// dispatched in evalValue
+  length: { minArity: 1, maxArity: 1, fn: () => 0 },// dispatched in evalValue
+  distance: { minArity: 2, maxArity: 2, fn: () => 0 },// dispatched in evalValue
+  normalize: { minArity: 1, maxArity: 1, fn: () => 0 },// dispatched in evalValue
+  len: { minArity: 1, maxArity: 1, fn: () => 0 },  // dispatched in evalValue
+  int: { minArity: 1, maxArity: 1, fn: () => 0 },  // dispatched in evalValue
+  float: { minArity: 1, maxArity: 1, fn: () => 0 },// dispatched in evalValue
 };
 
 /** Set of builtin names (used by the parser for call resolution + reserved call-position names). */
 export const BUILTIN_NAMES: ReadonlySet<string> = new Set(Object.keys(BUILTINS));
+
+/** B3D v5 scalar+vec3 overloaded parametric curves. */
+export const OVERLOAD_CURVES: ReadonlySet<string> = new Set(['lerp', 'bezier2', 'bezier3', 'hermite', 'catmull']);
 
 // ---------------- B3D v3: pure user functions (`fn`) ----------------
 
 /** Max nesting depth of `fn` calls (direct + mutual recursion). */
 export const MAX_FN_DEPTH = 32;
 
-/**
- * Evaluation environment threaded through `evalExpr`. Backward compatible: existing
- * `evalExpr(e, vars)` calls pass no `env`.
- *
- * STRICT PURITY: a user `fn` body sees ONLY its params + own `let`s + `moduleLets`
- * (pure module-level `let` constants) + `CONSTS` + `BUILTINS` + other `fn`s.
- * It NEVER sees caller-local scope, is side-effect-free on the scene, mutates nothing,
- * and cannot call `struct`s. (Call-site argument expressions are evaluated in caller scope.)
- */
+/** Var map; v1-v4 callers may pass `Map<string,number>`; v5 `Map<string,DslValue>`. */
+export type VarMap = ReadonlyMap<string, unknown>;
+
 /** B3D v4 resolver for `node.prop` inside Phase-3 `assert`. */
 export type NodePropResolver = (node: unknown, prop: NodeProp) => number;
 
@@ -191,62 +295,69 @@ export interface FnEnv {
   /** hoisted user `fn` definitions. */
   fns?: ReadonlyMap<string, FnDef>;
   /** pure module-level `let` constants visible to `fn` bodies + defaults (root scope vars). */
-  moduleLets?: ReadonlyMap<string, number>;
+  moduleLets?: ReadonlyMap<string, DslValue>;
   /** B3D v4 `node.prop` resolver; provided only in Phase-3 contract evaluation. */
   resolveNodeProp?: NodePropResolver;
 }
 
-const EMPTY_MAP: ReadonlyMap<string, number> = new Map();
+const EMPTY_MAP: ReadonlyMap<string, DslValue> = new Map();
 
 /** Signal for `return expr`. */
-class FnReturn { constructor(public readonly value: number) {} }
+class FnReturn { constructor(public readonly value: DslValue) {} }
+
+// ===================== scalar evalExpr (back-compat) + rich evalValue =====================
 
 /**
- * Evaluate a numeric expression safely. No `eval`, no `Function`. Returns number;
- * comparisons/logic -> 1/0. `env` (optional) supplies user `fn`s + module-level lets.
+ * B3D v1-v4 scalar entry point, UNCHANGED signature. Returns number; vec3/list in numeric
+ * context -> DslError. Comparisons/logic -> 1/0.
  */
-export function evalExpr(e: Expr, vars: ReadonlyMap<string, number>, env?: FnEnv, depth = 0): number {
+export function evalExpr(e: Expr, vars: VarMap, env?: FnEnv, depth = 0): number {
+  return asNumber(evalValue(e, vars, env, depth));
+}
+
+/** B3D v5 rich evaluator. */
+export function evalValue(e: Expr, vars: VarMap, env?: FnEnv, depth = 0): DslValue {
   switch (e.kind) {
     case 'num':
-      return e.value;
+      return num(e.value);
     case 'var': {
       const own = vars.get(e.name);
-      if (own !== undefined) return own;
+      if (own !== undefined) return toDsl(own, e.line);
       const c = CONSTS[e.name];
-      if (c !== undefined) return c;
+      if (c !== undefined) return num(c);
       throw new DslError(`unknown variable '${e.name}'`, e.line, e.col ?? 1, 'semantic');
     }
+    case 'list': {
+      if (e.items.length > MAX_LIST_LEN) throw new DslError(`list literal exceeds MAX_LIST_LEN=${MAX_LIST_LEN}`, e.line ?? 0, e.col ?? 1, 'semantic');
+      return { kind: 'list', value: e.items.map((it) => cloneValue(evalValue(it, vars, env, depth))) };
+    }
+    case 'index': {
+      const obj = evalValue(e.obj, vars, env, depth);
+      const idx = asInt(evalValue(e.index, vars, env, depth), 'index', e.line ?? 0);
+      const arr = asList(obj, 'indexed value', e.line ?? 0);
+      if (idx < 0 || idx >= arr.length) throw new DslError(`index ${idx} out of bounds [0, ${arr.length})`, e.line ?? 0, e.col ?? 1, 'semantic');
+      return cloneValue(arr[idx]!);
+    }
+    case 'member': {
+      const obj = evalValue(e.obj, vars, env, depth);
+      const v = asVec3(obj, `member .${e.prop}`, e.line ?? 0);
+      return num(e.prop === 'x' ? v[0] : e.prop === 'y' ? v[1] : v[2]);
+    }
     case 'unary': {
-      if (e.op === '!') return evalExpr(e.arg, vars, env, depth) !== 0 ? 0 : 1;
-      const v = evalExpr(e.arg, vars, env, depth);
-      return e.op === '-' ? -v : v;
+      if (e.op === '!') return num(asNumber(evalValue(e.arg, vars, env, depth), '!', 0) !== 0 ? 0 : 1);
+      const v = evalValue(e.arg, vars, env, depth);
+      if (e.op === '+') { if (v.kind === 'list') throw new DslError(`unary + not defined for list`, 0, 1, 'semantic'); return v; } // unary + identity on scalars + vec3
+      return negate(v, e.op); // unary -
     }
     case 'bin': {
-      // short-circuit boolean logic
-      if (e.op === '&&') return evalExpr(e.left, vars, env, depth) !== 0 && evalExpr(e.right, vars, env, depth) !== 0 ? 1 : 0;
-      if (e.op === '||') return evalExpr(e.left, vars, env, depth) !== 0 || evalExpr(e.right, vars, env, depth) !== 0 ? 1 : 0;
-
-      const l = evalExpr(e.left, vars, env, depth);
-      const r = evalExpr(e.right, vars, env, depth);
-      return applyBin(e.op, l, r);
+      // short-circuit boolean logic (scalar)
+      if (e.op === '&&') return num(asNumber(evalValue(e.left, vars, env, depth)) !== 0 && asNumber(evalValue(e.right, vars, env, depth)) !== 0 ? 1 : 0);
+      if (e.op === '||') return num(asNumber(evalValue(e.left, vars, env, depth)) !== 0 || asNumber(evalValue(e.right, vars, env, depth)) !== 0 ? 1 : 0);
+      const l = evalValue(e.left, vars, env, depth);
+      const r = evalValue(e.right, vars, env, depth);
+      return applyBinValue(e.op, l, r);
     }
-    case 'call': {
-      const b = BUILTINS[e.name];
-      if (b) {
-        if (e.args.length < b.minArity || e.args.length > b.maxArity) {
-          const want = b.maxArity === Infinity
-            ? `${b.minArity}+`
-            : b.minArity === b.maxArity ? `${b.minArity}` : `${b.minArity}..${b.maxArity}`;
-          throw new DslError(`'${e.name}' expects ${want} args, got ${e.args.length}`, e.line, e.col ?? 1, 'semantic');
-        }
-        // evaluate args in caller scope
-        const args = e.args.map((a) => evalExpr(a, vars, env, depth));
-        return b.fn(args, e.line);
-      }
-      const def = env?.fns?.get(e.name);
-      if (def) return callFn(def, e.args, vars, env ?? {}, e.line, e.col ?? 1, depth);
-      throw new DslError(`unknown function '${e.name}'`, e.line, e.col ?? 1, 'semantic');
-    }
+    case 'call': return callValue(e.name, e.args, vars, env ?? {}, e.line, e.col ?? 1, depth);
     case 'nodeProp': {
       // B3D v4: read-only world-space node geometry; ONLY valid in Phase-3 `assert`.
       const target = e.node;
@@ -257,25 +368,144 @@ export function evalExpr(e: Expr, vars: ReadonlyMap<string, number>, env?: FnEnv
         );
       }
       const resolver = env?.resolveNodeProp;
-      if (!resolver) {
-        throw new DslError(`node geometry property '${e.prop}' requires a Phase-3 scene context`, e.line, e.col ?? 1, 'semantic');
-      }
-      return resolver(target, e.prop);
+      if (!resolver) throw new DslError(`node geometry property '${e.prop}' requires a Phase-3 scene context`, e.line, e.col ?? 1, 'semantic');
+      return num(resolver(target, e.prop));
     }
   }
 }
 
+function negate(v: DslValue, _op: UnaryOp): DslValue {
+  if (v.kind === 'int' || v.kind === 'float') return num(-v.value);
+  if (v.kind === 'vec3') return { kind: 'vec3', value: [-v.value[0], -v.value[1], -v.value[2]] };
+  throw new DslError(`unary - requires number or vec3, got ${v.kind}`, 0, 1, 'semantic');
+}
+
 // ---------------- `fn` invocation (pure; recursion-guarded) ----------------
+
+function callValue(name: string, argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  // ---- B3D v5 value-level builtins ----
+  if (name === 'vec3') return evalVec3Builtin(argExprs, callerVars, env, line, col, depth);
+  if (name === 'len') {
+    if (argExprs.length !== 1) throw new DslError(`'len' expects 1 arg, got ${argExprs.length}`, line, col, 'semantic');
+    return num(asList(evalValue(argExprs[0]!, callerVars, env, depth), 'len', line).length);
+  }
+  if (name === 'int') {
+    if (argExprs.length !== 1) throw new DslError(`'int' expects 1 arg`, line, col, 'semantic');
+    return num(intOf(evalValue(argExprs[0]!, callerVars, env, depth), line));
+  }
+  if (name === 'float') {
+    if (argExprs.length !== 1) throw new DslError(`'float' expects 1 arg`, line, col, 'semantic');
+    return { kind: 'float', value: asNumber(evalValue(argExprs[0]!, callerVars, env, depth), 'float', line) };
+  }
+  if (name === 'dot' || name === 'cross' || name === 'length' || name === 'distance' || name === 'normalize') {
+    return evalVecBuiltin(name, argExprs, callerVars, env, line, col, depth);
+  }
+  if (OVERLOAD_CURVES.has(name)) {
+    // scalar+vec3 overload; scalar form falls through to closed BUILTINS below when all-scalar.
+    const argc = OVERLOAD_CURVES_ARITY[name]!;
+    if (argExprs.length !== argc) throw new DslError(`'${name}' expects ${argc} args, got ${argExprs.length}`, line, col, 'semantic');
+    const args = argExprs.map((a) => evalValue(a, callerVars, env, depth));
+    return applyCurveOverload(name, args, line);
+  }
+
+  // ---- existing closed scalar allowlist ----
+  const b = BUILTINS[name];
+  if (b && name !== 'vec3' && name !== 'dot' && name !== 'cross' && name !== 'length' && name !== 'distance' && name !== 'normalize' && name !== 'len' && name !== 'int' && name !== 'float') {
+    if (argExprs.length < b.minArity || argExprs.length > b.maxArity) {
+      const want = b.maxArity === Infinity ? `${b.minArity}+` : b.minArity === b.maxArity ? `${b.minArity}` : `${b.minArity}..${b.maxArity}`;
+      throw new DslError(`'${name}' expects ${want} args, got ${argExprs.length}`, line, col, 'semantic');
+    }
+    const args = argExprs.map((a) => asNumber(evalValue(a, callerVars, env, depth), name, line));
+    return num(b.fn(args, line));
+  }
+
+  // ---- hoisted user fns (pure) ----
+  const def = env?.fns?.get(name);
+  if (def) return callFn(def, argExprs, callerVars, env, line, col, depth);
+  throw new DslError(`unknown function '${name}'`, line, col, 'semantic');
+}
+
+const OVERLOAD_CURVES_ARITY: Readonly<Record<string, number>> = { lerp: 3, bezier2: 4, bezier3: 5, hermite: 5, catmull: 5 };
+
+function intOf(v: DslValue, line: number): number {
+  const n = asNumber(v, 'int', line);
+  if (!Number.isFinite(n)) throw new DslError(`int of non-finite`, line, 1, 'semantic');
+  return Math.trunc(n);
+}
+
+function evalVec3Builtin(argExprs: Expr[], vars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  if (argExprs.length !== 1 && argExprs.length !== 3) throw new DslError(`'vec3' expects 1 or 3 args, got ${argExprs.length}`, line, col, 'semantic');
+  const evalNum = (e: Expr): number => asNumber(evalValue(e, vars, env, depth), 'vec3 component', line);
+  if (argExprs.length === 1) {
+    const single = evalValue(argExprs[0]!, vars, env, depth);
+    if (single.kind === 'vec3') return single; // vec3(v) identity
+    const s = evalNum(argExprs[0]!);
+    return vec3v(s, s, s); // uniform vec3(s)
+  }
+  return vec3v(evalNum(argExprs[0]!), evalNum(argExprs[1]!), evalNum(argExprs[2]!));
+}
+
+function evalVecBuiltin(name: string, argExprs: Expr[], vars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  const args = argExprs.map((a) => evalValue(a, vars, env, depth));
+  if (name === 'length') {
+    if (args.length !== 1) throw new DslError(`'length' expects 1 arg`, line, col, 'semantic');
+    const v = asVec3(args[0]!, 'length', line); return { kind: 'float', value: Math.hypot(v[0], v[1], v[2]) };
+  }
+  if (name === 'normalize') {
+    if (args.length !== 1) throw new DslError(`'normalize' expects 1 arg`, line, col, 'semantic');
+    const v = asVec3(args[0]!, 'normalize', line); const len = Math.hypot(v[0], v[1], v[2]);
+    if (len < 1e-12) throw new DslError(`normalize of zero-length vector (|v| < 1e-12)`, line, col, 'semantic');
+    return { kind: 'vec3', value: [v[0] / len, v[1] / len, v[2] / len] };
+  }
+  if (args.length !== 2) throw new DslError(`'${name}' expects 2 args`, line, col, 'semantic');
+  const a = asVec3(args[0]!, name, line); const b = asVec3(args[1]!, name, line);
+  if (name === 'dot') return { kind: 'float', value: a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+  if (name === 'distance') return { kind: 'float', value: Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) };
+  // cross
+  return { kind: 'vec3', value: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] };
+}
+
+// ---- scalar+vec3 curve overload ----
+function isVec3(v: DslValue): v is { kind: 'vec3'; value: readonly [number, number, number] } { return v.kind === 'vec3'; }
+
+function applyCurveOverload(name: string, args: DslValue[], line: number): DslValue {
+  const anyVec = args.some((a) => a.kind === 'vec3');
+  if (!anyVec) {
+    // all scalar -> reuse exact scalar formula
+    const scalars = args.map((a) => asNumber(a, name, line));
+    return num(applyCurveScalar(name, scalars, line));
+  }
+  // vec3 overload: t (last arg) scalar; others vec3 (or scalar-num for t only); same type for point args
+  const t = asNumber(args[args.length - 1]!, `${name} t`, line);
+  const pts = args.slice(0, -1).map((a) => {
+    if (isVec3(a)) return a.value;
+    const s = asNumber(a, name, line); return [s, s, s] as const; // scalar broadcast
+  });
+  const out: [number, number, number] = [0, 0, 0];
+  for (let k = 0; k < 3; k++) out[k] = applyCurveScalar(name, pts.map((p) => p[k]!), line, t);
+  return { kind: 'vec3', value: out };
+}
+
+function applyCurveScalar(name: string, a: number[], line: number, tOverride?: number): number {
+  switch (name) {
+    case 'lerp': { const [p0, p1, t] = tOverride === undefined ? [a[0]!, a[1]!, a[2]!] : [a[0]!, a[1]!, tOverride]; return p0 + (p1 - p0) * t; }
+    case 'bezier2': { const [p0, p1, p2, t] = tOverride === undefined ? [a[0]!, a[1]!, a[2]!, a[3]!] : [a[0]!, a[1]!, a[2]!, tOverride]; const u = 1 - t; return u * u * p0 + 2 * u * t * p1 + t * t * p2; }
+    case 'bezier3': { const [p0, p1, p2, p3, t] = tOverride === undefined ? [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!] : [a[0]!, a[1]!, a[2]!, a[3]!, tOverride]; const u = 1 - t; return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3; }
+    case 'hermite': { const [p0, m0, p1, m1, t] = tOverride === undefined ? [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!] : [a[0]!, a[1]!, a[2]!, a[3]!, tOverride]; const t2 = t * t; const t3 = t2 * t; return (2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * m0 + (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * m1; }
+    case 'catmull': { const [p0, p1, p2, p3, t] = tOverride === undefined ? [a[0]!, a[1]!, a[2]!, a[3]!, a[4]!] : [a[0]!, a[1]!, a[2]!, a[3]!, tOverride]; const t2 = t * t; const t3 = t2 * t; return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3); }
+    default: throw new DslError(`unknown curve '${name}'`, line, 1, 'semantic');
+  }
+}
 
 function callFn(
   def: FnDef,
   argExprs: Expr[],
-  callerVars: ReadonlyMap<string, number>,
+  callerVars: VarMap,
   env: FnEnv,
   line: number,
   col: number,
   depth: number,
-): number {
+): DslValue {
   const name = def.name;
   if (depth >= MAX_FN_DEPTH) {
     throw new DslError(`fn recursion depth exceeded MAX_FN_DEPTH=${MAX_FN_DEPTH} calling '${name}'`, line, col, 'semantic');
@@ -285,81 +515,90 @@ function callFn(
     throw new DslError(`fn '${name}' expects at most ${params.length} args, got ${argExprs.length}`, line, col, 'semantic');
   }
   const moduleLets = env.moduleLets ?? EMPTY_MAP;
-  // evaluate explicit args in CALLER scope (caller-locals allowed here only)
-  const explicit: number[] = argExprs.map((a) => {
-    const v = evalExpr(a, callerVars, env, depth);
-    if (!Number.isFinite(v)) throw new DslError(`non-finite argument to fn '${name}'`, line, col, 'semantic');
+  // evaluate explicit args in CALLER scope (caller-locals allowed here only); clone lists for purity
+  const explicit: DslValue[] = argExprs.map((a) => {
+    const v = cloneValue(evalValue(a, callerVars, env, depth));
+    if ((v.kind === 'int' || v.kind === 'float') && !Number.isFinite(v.value)) throw new DslError(`non-finite argument to fn '${name}'`, line, col, 'semantic');
     return v;
   });
 
-  // STRICT PURITY: body scope = module-level lets + params + own lets (NOT caller scope)
-  const scope = new Map<string, number>(moduleLets);
+  // STRICT PURITY: body scope = module-level lets + params + own lets (NOT caller scope); module lists cloned.
+  const scope = new Map<string, DslValue>();
+  for (const [k, v] of moduleLets) scope.set(k, cloneValue(v));
   for (let i = 0; i < params.length; i++) {
     const p = params[i]!;
-    let value: number;
+    let value: DslValue;
     if (i < explicit.length) {
       value = explicit[i]!;
     } else if (p.default !== undefined) {
-      // defaults: left->right; see module-level lets + earlier bound params
-      value = evalExpr(p.default, scope, env, depth + 1);
-      if (!Number.isFinite(value)) throw new DslError(`non-finite default for param '${p.name}' of fn '${name}'`, p.line, p.col, 'semantic');
+      value = evalValue(p.default, scope, env, depth + 1); // defaults: left->right; module + earlier params
+      if ((value.kind === 'int' || value.kind === 'float') && !Number.isFinite(value.value)) throw new DslError(`non-finite default for param '${p.name}' of fn '${name}'`, p.line, p.col, 'semantic');
     } else {
       throw new DslError(`fn '${name}' missing required argument '${p.name}'`, line, col, 'semantic');
     }
-    scope.set(p.name, value);
+    scope.set(p.name, cloneValue(applyType(p.type, value, `fn '${name}' param '${p.name}'`, p.line)));
   }
 
-  let result: number;
+  let result: DslValue;
   try {
     runFnBlock(def.body, scope, env, depth + 1);
-    // fell off end without return
     throw new DslError(`fn '${name}' fell off the end without 'return expr'`, def.line, def.col, 'semantic');
   } catch (sig) {
     if (sig instanceof FnReturn) result = sig.value;
     else throw sig;
   }
-  // evalFinite on return value
-  if (!Number.isFinite(result)) throw new DslError(`fn '${name}' returned non-finite number`, line, col, 'semantic');
-  return result;
+  // finiteness on numeric results
+  if ((result.kind === 'int' || result.kind === 'float') && !Number.isFinite(result.value)) throw new DslError(`fn '${name}' returned non-finite number`, line, col, 'semantic');
+  return applyType(def.returnType, result, `fn '${name}' return`, line);
 }
 
-function runFnBlock(stmts: FnStmt[], scope: Map<string, number>, env: FnEnv, depth: number): void {
+function runFnBlock(stmts: FnStmt[], scope: Map<string, DslValue>, env: FnEnv, depth: number): void {
   for (const s of stmts) runFnStmt(s, scope, env, depth);
 }
 
-function runFnStmt(s: FnStmt, scope: Map<string, number>, env: FnEnv, depth: number): void {
+function runFnStmt(s: FnStmt, scope: Map<string, DslValue>, env: FnEnv, depth: number): void {
   switch (s.kind) {
     case 'let': {
-      const v = evalExpr(s.expr, scope, env, depth);
-      if (!Number.isFinite(v)) throw new DslError(`non-finite value for 'let ${s.name}'`, s.line, s.col ?? 1, 'semantic');
-      scope.set(s.name, v);
+      const v = evalValue(s.expr, scope, env, depth);
+      scope.set(s.name, cloneValue(applyType(s.type, v, `let ${s.name}`, s.line)));
+      return;
+    }
+    case 'push': {
+      pushInScope(scope, s.name, evalValue(s.expr, scope, env, depth), s.line);
       return;
     }
     case 'if': {
-      if (evalExpr(s.cond, scope, env, depth) !== 0) runFnBlock(s.then, scope, env, depth);
+      if (asNumber(evalValue(s.cond, scope, env, depth)) !== 0) runFnBlock(s.then, scope, env, depth);
       else if (s.else) runFnBlock(s.else, scope, env, depth);
       return;
     }
     case 'for': {
-      const start = evalExpr(s.start, scope, env, depth);
-      const end = evalExpr(s.end, scope, env, depth);
-      const step = s.step ? evalExpr(s.step, scope, env, depth) : 1;
+      const start = asNumber(evalValue(s.start, scope, env, depth));
+      const end = asNumber(evalValue(s.end, scope, env, depth));
+      const step = s.step ? asNumber(evalValue(s.step, scope, env, depth)) : 1;
       const values = boundedRange(start, end, step, s.inclusive, s.line, s.col);
-      // `for` body runs in `scope`; only the LOOP VAR is saved/restored. `let` inside the
-      // body updates the enclosing binding so pure accumulation (`let s=0 ... let s=s+i`) works.
+      // `for` body runs in `scope`; only LOOP VAR saved/restored. `let`/`push` accumulate.
       const had = scope.has(s.name); const saved = scope.get(s.name);
       try {
-        for (const v of values) { scope.set(s.name, v); runFnBlock(s.body, scope, env, depth); }
+        for (const v of values) { scope.set(s.name, num(v)); runFnBlock(s.body, scope, env, depth); }
       } finally {
         if (had) scope.set(s.name, saved!); else scope.delete(s.name);
       }
       return;
     }
     case 'return': {
-      const v = evalExpr(s.expr, scope, env, depth);
-      throw new FnReturn(v);
+      throw new FnReturn(cloneValue(evalValue(s.expr, scope, env, depth)));
     }
   }
+}
+
+/** `push listIdent expr`: append cloned value; rebind `name` in `scope`; never mutate caller/module. */
+export function pushInScope(scope: Map<string, DslValue>, name: string, value: DslValue, line: number): void {
+  const cur = scope.get(name);
+  if (cur === undefined || cur.kind !== 'list') throw new DslError(`push target '${name}' is not a list`, line, 1, 'semantic');
+  if (cur.value.length + 1 > MAX_LIST_LEN) throw new DslError(`list exceeds MAX_LIST_LEN=${MAX_LIST_LEN}`, line, 1, 'semantic');
+  // clone-on-write: produce a NEW list; original (caller/module) array never touched.
+  scope.set(name, { kind: 'list', value: [...cur.value, cloneValue(value)] });
 }
 
 // ---------------- shared bounded range (scene `for` + `fn` `for`) ----------------
@@ -374,7 +613,6 @@ export function boundedRange(start: number, end: number, step: number, inclusive
   if (step === 0) throw new DslError(`for step must not be 0`, line, col, 'semantic');
   if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(step)) throw new DslError(`for range must be finite`, line, col, 'semantic');
   const ascending = step > 0;
-  // k bound + per-iteration cap; throw before any body execution / allocation
   for (let k = 0; k <= MAX_LOOP_ITERS + 1; k++) {
     const v = start + k * step;
     const within = ascending
@@ -389,33 +627,77 @@ export function boundedRange(start: number, end: number, step: number, inclusive
   return out;
 }
 
-// ---------------- binop + finite ----------------
+// ---------------- binop ----------------
 
-function applyBin(op: BinOp, l: number, r: number): number {
+export function applyBin(op: BinOp, l: number, r: number): number {
+  // scalar projection retained for v1-v4
+  return asNumber(applyBinValue(op, num(l), num(r)));
+}
+
+export function applyBinValue(op: BinOp, l: DslValue, r: DslValue): DslValue {
+  const lv = l.kind === 'int' || l.kind === 'float';
+  const rv = r.kind === 'int' || r.kind === 'float';
+  const lvec = l.kind === 'vec3'; const rvec = r.kind === 'vec3';
+
+  // equality / inequality
+  if (op === '==' || op === '!=') {
+    let eq: boolean;
+    if (lvec && rvec) eq = l.value[0] === r.value[0] && l.value[1] === r.value[1] && l.value[2] === r.value[2];
+    else if (lv && rv) eq = (l as { value: number }).value === (r as { value: number }).value;
+    else if (l.kind !== r.kind) eq = false;
+    else throw new DslError(`cannot compare ${l.kind} with ==`, 0, 1, 'semantic');
+    return num(op === '==' ? (eq ? 1 : 0) : (eq ? 0 : 1));
+  }
+
+  // boolean logic (scalar) handled by caller; keep total here
+  if (op === '&&' || op === '||') {
+    const a = asNumber(l); const b = asNumber(r);
+    return num(op === '&&' ? (a !== 0 && b !== 0 ? 1 : 0) : (a !== 0 || b !== 0 ? 1 : 0));
+  }
+
+  // ordering: scalar only
+  if (op === '<' || op === '<=' || op === '>' || op === '>=') {
+    const a = asNumber(l, 'comparison', 0); const b = asNumber(r, 'comparison', 0);
+    switch (op) { case '<': return num(a < b ? 1 : 0); case '<=': return num(a <= b ? 1 : 0); case '>': return num(a > b ? 1 : 0); default: return num(a >= b ? 1 : 0); }
+  }
+
+  // vec3 arithmetic
+  if (l.kind === 'vec3' || r.kind === 'vec3') {
+    if (op === '+' || op === '-') {
+      if (l.kind !== 'vec3' || r.kind !== 'vec3') throw new DslError(`vec3 ${op} requires both sides vec3; reject vec3 ${op} scalar`, 0, 1, 'semantic');
+      const a = l.value; const b = r.value; const s = op === '+' ? 1 : -1;
+      return { kind: 'vec3', value: [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]] };
+    }
+    if (op === '*') {
+      if (l.kind === 'vec3' && r.kind === 'vec3') throw new DslError(`vec3 * vec3 not allowed; use dot()`, 0, 1, 'semantic');
+      const v = l.kind === 'vec3' ? l.value : (r.kind === 'vec3' ? r.value : null);
+      const scalar = l.kind === 'int' || l.kind === 'float' ? l.value : (r.kind === 'int' || r.kind === 'float' ? r.value : null);
+      if (v === null || scalar === null) throw new DslError(`vec3 * requires scalar`, 0, 1, 'semantic');
+      return { kind: 'vec3', value: [v[0] * scalar, v[1] * scalar, v[2] * scalar] };
+    }
+    if (op === '/') {
+      if (l.kind !== 'vec3' || (r.kind !== 'int' && r.kind !== 'float')) throw new DslError(`vec3 / requires vec3 / scalar`, 0, 1, 'semantic');
+      const d = r.value; if (d === 0) throw new DslError(`vec3 division by zero`, 0, 1, 'semantic');
+      const v = l.value; return { kind: 'vec3', value: [v[0] / d, v[1] / d, v[2] / d] };
+    }
+    throw new DslError(`operator '${op}' not defined for vec3`, 0, 1, 'semantic');
+  }
+
+  // scalar arithmetic
+  const a = asNumber(l, 'arithmetic', 0); const b = asNumber(r, 'arithmetic', 0);
   switch (op) {
-    case '+': return l + r;
-    case '-': return l - r;
-    case '*': return l * r;
-    case '/':
-      if (r === 0) throw new DslError('division by zero', 0, 1, 'semantic');
-      return l / r;
-    case '%':
-      if (r === 0) throw new DslError('modulo by zero', 0, 1, 'semantic');
-      return l % r;
-    case '==': return l === r ? 1 : 0;
-    case '!=': return l !== r ? 1 : 0;
-    case '<': return l < r ? 1 : 0;
-    case '<=': return l <= r ? 1 : 0;
-    case '>': return l > r ? 1 : 0;
-    case '>=': return l >= r ? 1 : 0;
-    case '&&': return l !== 0 && r !== 0 ? 1 : 0; // unreachable (short-circuited) but kept total
-    case '||': return l !== 0 || r !== 0 ? 1 : 0; // unreachable (short-circuited) but kept total
+    case '+': return num(a + b);
+    case '-': return num(a - b);
+    case '*': return num(a * b);
+    case '/': if (b === 0) throw new DslError('division by zero', 0, 1, 'semantic'); return num(a / b);
+    case '%': if (b === 0) throw new DslError('modulo by zero', 0, 1, 'semantic'); return num(a % b);
+    default: throw new DslError(`unknown op '${op}'`, 0, 1, 'semantic');
   }
 }
 
 /** Evaluate and require a finite number. */
-export function evalFinite(e: Expr, vars: ReadonlyMap<string, number>, line: number, env?: FnEnv): number {
-  const v = evalExpr(e, vars, env);
+export function evalFinite(e: Expr, vars: VarMap, line: number, env?: FnEnv): number {
+  const v = asNumber(evalValue(e, vars, env), 'number', line);
   if (!Number.isFinite(v)) throw new DslError(`non-finite number`, line, 1, 'semantic');
   return v;
 }

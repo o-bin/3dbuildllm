@@ -1,6 +1,37 @@
-/** Concise B3D v4 reference for external LLMs (copied by the "Copy LLM Prompt" button). */
-export const LLM_PROMPT = `You generate B3D v4, a compact line/block 3D modeling DSL rendered with Three.js. Output ONLY B3D code.
-B3D v4 is 100% backward compatible with B3D v1 + v2 + v3 (everything below keeps working).
+/** Concise B3D v5 reference for external LLMs (copied by the "Copy LLM Prompt" button). */
+export const LLM_PROMPT = `You generate B3D v5, a compact line/block 3D modeling DSL rendered with Three.js. Output ONLY B3D code.
+B3D v5 is 100% backward compatible with B3D v1 + v2 + v3 + v4 (everything below keeps working).
+
+===================== B3D v5 =====================
+FIRST-CLASS TYPES (DslValue = int | float | vec3 | list; NO 'any', NO eval, NO Math.random)
+- 'DslValue' discriminated union: 'int' (Number.isInteger), 'float', 'vec3', 'list'. Untyped v1-v4 numeric semantics preserved.
+- optional annotations on 'let', 'fn' params/return, 'struct' params: 'let n: int', 'let v: vec3', 'let xs: list', 'fn f(a: int): vec3', 'struct S(p: float, ...)'. ': int' enforces Number.isInteger at binding (let n: int = 3.5 -> DslError).
+- builtins 'int(x)' (truncate finite toward 0), 'float(x)'. 
+VEC3 (first-class)
+- 'vec3(x,y,z)' / 'vec3(s)' uniform; postfix '.x' '.y' '.z' member in Phase-1 exprs: 'p.y', '(a + b).x', 'vec3(1,2,3).x', 'arr[i].y'. 
+  '.x/.y/.z' (value member, DISJOINT from v4 'node.prop' names minX/maxX/minY/maxY/minZ/maxZ/width/height/depth/cx/cy/cz/tris; 'x','y','z' are NOT node props). v4 'assert node.minY' / 'node.width' node-prop reads unaffected + Phase-3-only.
+- operators 'vec3+vec3', 'vec3-vec3', '-vec3', 'vec3*scalar', 'scalar*vec3', 'vec3/scalar' (scalar 0 -> DslError), 'vec3==vec3', 'vec3!=vec3'. REJECT 'vec3+scalar', 'vec3*vec3', ordering/'%' on vec3. 
+- 'dot(a,b)->float', 'cross(a,b)->vec3', 'length(v)->float', 'distance(a,b)->float', 'normalize(v)->vec3' (|v|<1e-12 -> DslError). 
+- overload 'lerp', 'bezier2', 'bezier3', 'hermite', 'catmull' for scalar AND vec3 (per-component; 't' scalar; unclamped). 
+- single vec3 anywhere 3D coords accepted: 'at:vecExpr' / 'at vecExpr', 'point vec3Expr', 'sculpt at:vecExpr', 'anchor name at:vecExpr dir:vecExpr up:vecExpr', 'array offset', 'rot', 'scale', 'arch_span up', 'link'/'ground'/'at' refs. existing 'x,y,z' unchanged. 
+LIST (first-class)
+- literal '[e1, e2, ...]' '[]'; index 'expr[intIdx]' (integer 0<=idx<len -> DslError); chained 'arr[i].y'; 'len(list)->int'. 
+- 'push listIdent expr' statement (append; mutates the list variable in current scope; MAX_LIST_LEN=10000). 
+- 'fn' purity: fn bodies may create/push LOCAL lists; NEVER mutate caller/module lists (lists cloned on bind/arg/module; clone-on-write). 
+CREATE (custom primitive kernel; src/geometry/create.ts; standard mesh SceneNode; all modifiers/transforms/anchor/link/verify_*/GLB work)
+- 'create mesh [mat/inline] [name:n] { ... }' raw topology. inside: 'let','if/else',bounded 'for','push', 'vert(x,y,z)'/'vert(vec3)' -> 0-based int idx ('let v0:int = vert(...)' or statement), 'tri i0,i1,i2', 'quad i0,i1,i2,i3' (integer idx [0,vertCount), distinct per triangle -> DslError).
+- 'create surface uSegs:N vSegs:M [uClosed][vClosed][capStart][capEnd][mat/inline][name:n] { ... }' parametric formula surface. 
+  per 'iu in 0..=uSegs, iv in 0..=vSegs' (welded seam: uClosed nu=uSegs; vClosed nv=vSegs) bind 'iu:int','iv:int','u:float=iu/uSegs','v:float=iv/vSegs'. body 'let','if/else','for','fn', ends 'return vec3Expr' or 'point vec3Expr'. 
+  canonical winding 'tri(a,b,c)+tri(a,c,d)' (normal P_u x P_v); 'capStart/capEnd' centroid caps; 'orientOutward' (signed-volume flip V>0); weld + collapsed-pole drop; watertight 'verify_manifold'. 
+- 'create loft [uClosed][capStart][capEnd][mat/inline][name:n] { ... }' variable-section sweep. 'ring listOfVec3Expr'; every ring >=3 vec3 + match first count; stitch consecutive + centroid caps; same winding/orient; 'verify_manifold'.
+- safety caps BEFORE allocation: MAX_CREATE_VERTS=100000, MAX_TRIS_PER_NODE=150000, MAX_TOTAL_TRIS=300000, MAX_LOOP_ITERS=256, MAX_LIST_LEN=10000.
+ARCH_SPAN (two-point pinned arch; Phase-2 DAG)
+- 'arch_span [shape:semicircle|catenary|parabola] [rise:expr] [radius:expr] [segments:N] [radialSegments:M] [up:vec3|x,y,z] [pin:ground|structure] from <refA> to <refB> [mat/inline][name:n]'. 'from','to' REQUIRED.
+- '<ref>' = 'node.anchor' | 'node.child.anchor' | 'at:x,y,z' ('at:vec3expr') | 'ground(x,z)' (world (x,0,z)). 'ground(x,z)' also valid for 'link'/'link_span'/verifiers. 
+- Phase-2: depends on ownerA+ownerB; runs AFTER link/link_span settle; 'TubeGeometry' pinned strictly between final world A,B. 'shape:semicircle' true circular arc height ||B-A||/2 unless 'rise' scales. Reject chord <1e-6 or (B-A)||up. 'pin:ground' verify |y|<=0.02 on both settled endpoints. 'pin:structure' no ground check (use for elevated piers). Register ownerA<->ownerB 'verify_connected'. 
+=================================================
+
+
 
 SYNTAX
 - One statement per line. # starts a comment. Blocks { } nest. No semicolons. No eval. B3D v1 + v2 + v3 fully supported.
