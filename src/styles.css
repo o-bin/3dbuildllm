@@ -1,0 +1,55 @@
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: #2b2b2b; color: #ddd; font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; }
+#app { display: flex; flex-direction: column; height: 100%; }
+
+#toolbar {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  background: #1f1f1f; border-bottom: 1px solid #3a3a3a; flex: 0 0 auto; flex-wrap: wrap;
+}
+#toolbar .brand { font-weight: 600; color: #fff; margin-right: 8px; }
+#toolbar button, #toolbar select {
+  background: #333; color: #eee; border: 1px solid #4a4a4a; border-radius: 4px;
+  padding: 4px 10px; cursor: pointer; font-size: 12px;
+}
+#toolbar button:hover, #toolbar select:hover { background: #3d3d3d; }
+#toolbar button.active { background: #3b5b8c; border-color: #4b7bcc; }
+.preset-label { display: inline-flex; align-items: center; gap: 6px; color: #bbb; font-size: 12px; }
+
+#split { flex: 1 1 auto; display: flex; min-height: 0; }
+#editor-pane { flex: 0 0 45%; display: flex; flex-direction: column; border-right: 1px solid #3a3a3a; min-width: 0; }
+#viewport-pane { flex: 1 1 55%; position: relative; min-width: 0; }
+#canvas { width: 100%; height: 100%; display: block; }
+
+#editor { flex: 1 1 auto; display: flex; min-height: 0; background: #1e1e1e; }
+#gutter {
+  flex: 0 0 auto; padding: 8px 6px 8px 8px; text-align: right; color: #666;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px;
+  line-height: 18px; user-select: none; white-space: pre; overflow: hidden; background: #1a1a1a;
+  border-right: 1px solid #2a2a2a; min-width: 34px;
+}
+#code {
+  flex: 1 1 auto; resize: none; border: 0; outline: none; background: #1e1e1e; color: #e6e6e6;
+  padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 18px; tab-size: 2; white-space: pre; overflow: auto;
+}
+
+#diagnostics {
+  flex: 0 0 auto; padding: 6px 10px; background: #4a1f1f; color: #ffb3b3;
+  border-bottom: 1px solid #6a2a2a; font-family: ui-monospace, monospace; font-size: 12px;
+}
+#diagnostics.hidden { display: none; }
+
+#hud {
+  position: absolute; right: 8px; bottom: 8px; padding: 4px 8px; border-radius: 4px;
+  background: rgba(0,0,0,0.55); color: #cfcfcf; font-family: ui-monospace, monospace; font-size: 11px;
+  pointer-events: none;
+}
+#status { flex: 0 0 auto; padding: 4px 10px; background: #1f1f1f; border-top: 1px solid #3a3a3a; color: #9a9a9a; font-size: 11px; }
+#status.error { color: #ffb3b3; background: #3a1f1f; }
+
+/* B3D v3 non-blocking contract banner */
+#contract-banner { background: #2a2417; color: #f5d67a; border-bottom: 1px solid #4a3f1f; padding: 6px 10px; font-size: 11px; white-space: pre-wrap; }
+#contract-banner.hidden { display: none; }
+#status.contract-warn { color: #f5d67a; background: #2a2417; }

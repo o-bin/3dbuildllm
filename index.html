@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>build3dllm — B3D 3D modeling</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="toolbar">
+        <span class="brand">build3dllm</span>
+        <label class="preset-label">Presets
+          <select id="preset"><option value="">— load —</option></select>
+        </label>
+        <button id="wireframe" type="button">Wireframe</button>
+        <button id="grid" type="button">Grid</button>
+        <button id="reset" type="button">Reset Camera</button>
+        <button id="export" type="button">Export .GLB</button>
+        <button id="copy-prompt" type="button">Copy LLM Prompt</button>
+        <button id="live-sync" type="button">Live Sync (src/scene.b3d)</button>
+      </header>
+      <main id="split">
+        <section id="editor-pane">
+          <div id="diagnostics" class="hidden"></div>
+          <div id="editor">
+            <div id="gutter" aria-hidden="true"></div>
+            <textarea id="code" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"></textarea>
+          </div>
+        </section>
+        <section id="viewport-pane">
+          <canvas id="canvas"></canvas>
+          <div id="hud">verts 0 · tris 0</div>
+        </section>
+      </main>
+      <footer id="status">ready</footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

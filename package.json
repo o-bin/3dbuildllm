@@ -1,0 +1,25 @@
+{
+  "name": "build3dllm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Web-based 3D modeling & sculpting environment with a compact LLM-friendly B3D DSL on Three.js.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "inspect": "vite-node scripts/inspect.ts"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/three": "^0.187.0",
+    "typescript": "^5.9.3",
+    "vite": "^5.4.21",
+    "vitest": "^1.6.1"
+  }
+}
