@@ -605,3 +605,61 @@ export function meshSignature(tris: WorldTri[], trisCount: number): MeshSig | nu
   const bb = trisAABB(tris); if (!bb) return null;
   return { center: bb.min.clone().add(bb.max).multiplyScalar(0.5), size: bb.max.clone().sub(bb.min), tris: trisCount };
 }
+
+// ===================== B3D v5.5 additive helpers (closest point + signed distance) =====================
+
+/**
+ * BVH-accelerated closest point on a triangle soup. Best-first traversal over `BVHNode`,
+ * leaves use exact `closestPointOnTriangle`. Returns world-space closest point.
+ */
+export function closestPointOnTriangleBvh(p: THREE.Vector3, bvh: TriangleBVH): THREE.Vector3 {
+  if (bvh.items.length === 0) return p.clone();
+  let best = Infinity;
+  let bestPoint = p.clone();
+  // seed with a full leaf scan lower bound; best-first prune by AABB lower bound
+  const queue: Array<{ node: BVHNode; lower: number }> = [{ node: bvh.root, lower: aabbDistanceSq(p, bvh.root.bb) }];
+  while (queue.length > 0) {
+    let bestIdx = 0;
+    for (let i = 1; i < queue.length; i++) if (queue[i]!.lower < queue[bestIdx]!.lower) bestIdx = i;
+    const item = queue.splice(bestIdx, 1)[0]!;
+    if (item.lower > best + POINT_MESH_EPS) continue;
+    const node = item.node;
+    if (node.tris) {
+      for (const i of node.tris) {
+        const cp = closestPointOnTriangle(p, bvh.items[i]!.t);
+        const d2 = p.distanceToSquared(cp);
+        if (d2 < best) { best = d2; bestPoint = cp; }
+      }
+      continue;
+    }
+    if (node.left) {
+      const lower = aabbDistanceSq(p, node.left.bb);
+      if (lower <= best + POINT_MESH_EPS) queue.push({ node: node.left, lower });
+    }
+    if (node.right) {
+      const lower = aabbDistanceSq(p, node.right.bb);
+      if (lower <= best + POINT_MESH_EPS) queue.push({ node: node.right, lower });
+    }
+  }
+  return bestPoint;
+}
+
+/**
+ * Exact signed distance to a closed mesh triangle soup: `(inside ? -1 : +1) * minDistance`,
+ * + `offset`. Reuses `pointToMeshDistBvh` + `pointInsideMeshBvh` (ray-casting parity).
+ */
+export function signedDistanceToMeshBvh(p: THREE.Vector3, bvh: TriangleBVH, offset = 0): number {
+  if (bvh.items.length === 0) return offset;
+  const d = pointToMeshDistBvh(p, bvh);
+  const inside = pointInsideMeshBvh(p, bvh);
+  return (inside ? -d : d) + offset;
+}
+
+/** closest point on a closed mesh + signed distance + inside flag. */
+export interface ClosestSurface { point: THREE.Vector3; distance: number; signedDistance: number; inside: boolean; }
+export function closestSurfaceBvh(p: THREE.Vector3, bvh: TriangleBVH, offset = 0): ClosestSurface {
+  const point = closestPointOnTriangleBvh(p, bvh);
+  const distance = p.distanceTo(point);
+  const inside = bvh.items.length > 0 ? pointInsideMeshBvh(p, bvh) : false;
+  return { point, distance, signedDistance: (inside ? -distance : distance) + offset, inside };
+}

@@ -272,6 +272,8 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   len: { minArity: 1, maxArity: 1, fn: () => 0 },  // dispatched in evalValue
   int: { minArity: 1, maxArity: 1, fn: () => 0 },  // dispatched in evalValue
   float: { minArity: 1, maxArity: 1, fn: () => 0 },// dispatched in evalValue
+  // ---- B3D v5.5 forward-kinematic chain (handled in callValue; cannot be shadowed) ----
+  fk_chain: { minArity: 6, maxArity: 7, fn: () => 0 }, // dispatched in callValue
 };
 
 /** Set of builtin names (used by the parser for call resolution + reserved call-position names). */
@@ -384,6 +386,7 @@ function negate(v: DslValue, _op: UnaryOp): DslValue {
 
 function callValue(name: string, argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
   // ---- B3D v5 value-level builtins ----
+  if (name === 'fk_chain') return evalFkChain(argExprs, callerVars, env, line, col, depth);
   if (name === 'vec3') return evalVec3Builtin(argExprs, callerVars, env, line, col, depth);
   if (name === 'len') {
     if (argExprs.length !== 1) throw new DslError(`'len' expects 1 arg, got ${argExprs.length}`, line, col, 'semantic');
@@ -410,7 +413,7 @@ function callValue(name: string, argExprs: Expr[], callerVars: VarMap, env: FnEn
 
   // ---- existing closed scalar allowlist ----
   const b = BUILTINS[name];
-  if (b && name !== 'vec3' && name !== 'dot' && name !== 'cross' && name !== 'length' && name !== 'distance' && name !== 'normalize' && name !== 'len' && name !== 'int' && name !== 'float') {
+  if (b && name !== 'fk_chain' && name !== 'vec3' && name !== 'dot' && name !== 'cross' && name !== 'length' && name !== 'distance' && name !== 'normalize' && name !== 'len' && name !== 'int' && name !== 'float') {
     if (argExprs.length < b.minArity || argExprs.length > b.maxArity) {
       const want = b.maxArity === Infinity ? `${b.minArity}+` : b.minArity === b.maxArity ? `${b.minArity}` : `${b.minArity}..${b.maxArity}`;
       throw new DslError(`'${name}' expects ${want} args, got ${argExprs.length}`, line, col, 'semantic');
@@ -704,3 +707,125 @@ export function evalFinite(e: Expr, vars: VarMap, line: number, env?: FnEnv): nu
 
 /** Truthiness for `if` / conditions. */
 export function truthy(v: number): boolean { return v !== 0; }
+
+// ===================== B3D v5.5 fk_chain: forward-kinematic articulated chains =====================
+
+/** quaternion `[w,x,y,z]`. */
+type Quat = readonly [number, number, number, number];
+
+const LOCAL_X: readonly [number, number, number] = [1, 0, 0];
+const LOCAL_Y: readonly [number, number, number] = [0, 1, 0];
+const LOCAL_Z: readonly [number, number, number] = [0, 0, 1];
+
+function qMul(a: Quat, b: Quat): Quat {
+  return [
+    a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+    a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+    a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+    a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+  ];
+}
+function qNorm(q: Quat): Quat {
+  const l = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  if (l < 1e-12) return [1, 0, 0, 0];
+  return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+}
+/** quaternion for rotation `angleDeg` about unit `axis`. */
+function qAxis(axis: readonly [number, number, number], angleDeg: number): Quat {
+  const h = (angleDeg * DEG) / 2; const s = Math.sin(h);
+  return [Math.cos(h), axis[0] * s, axis[1] * s, axis[2] * s];
+}
+/** rotate vec3 by quaternion. */
+function qApply(q: Quat, v: readonly [number, number, number]): [number, number, number] {
+  const w = q[0]; const x = q[1]; const y = q[2]; const z = q[3];
+  const vx = v[0]; const vy = v[1]; const vz = v[2];
+  // t = 2 * cross(q.xyz, v)
+  const tx = 2 * (y * vz - z * vy); const ty = 2 * (z * vx - x * vz); const tz = 2 * (x * vy - y * vx);
+  // v' = v + w*t + cross(q.xyz, t)
+  return [
+    vx + w * tx + (y * tz - z * ty),
+    vy + w * ty + (z * tx - x * tz),
+    vz + w * tz + (x * ty - y * tx),
+  ];
+}
+/** quaternion from orthonormal right-handed basis columns (local+X=right,+Y=up,+Z=fwd). */
+function qFromBasis(right: readonly [number, number, number], up: readonly [number, number, number], fwd: readonly [number, number, number]): Quat {
+  const m00 = right[0]; const m01 = up[0]; const m02 = fwd[0];
+  const m10 = right[1]; const m11 = up[1]; const m12 = fwd[1];
+  const m20 = right[2]; const m21 = up[2]; const m22 = fwd[2];
+  const tr = m00 + m11 + m22;
+  let w: number; let x: number; let y: number; let z: number;
+  if (tr > 0) {
+    const S = Math.sqrt(tr + 1.0) * 2; w = 0.25 * S; x = (m21 - m12) / S; y = (m02 - m20) / S; z = (m10 - m01) / S;
+  } else if (m00 > m11 && m00 > m22) {
+    const S = Math.sqrt(1.0 + m00 - m11 - m22) * 2; w = (m21 - m12) / S; x = 0.25 * S; y = (m01 + m10) / S; z = (m02 + m20) / S;
+  } else if (m11 > m22) {
+    const S = Math.sqrt(1.0 + m11 - m00 - m22) * 2; w = (m02 - m20) / S; x = (m01 + m10) / S; y = 0.25 * S; z = (m12 + m21) / S;
+  } else {
+    const S = Math.sqrt(1.0 + m22 - m00 - m11) * 2; w = (m10 - m01) / S; x = (m02 + m20) / S; y = (m12 + m21) / S; z = 0.25 * S;
+  }
+  return qNorm([w, x, y, z]);
+}
+
+function numList(v: DslValue, what: string, k: number, line: number): number[] {
+  const arr = asList(v, what, line);
+  if (arr.length !== k) throw new DslError(`fk_chain: '${what}' length ${arr.length} != lengths.length ${k}`, line, 1, 'semantic');
+  return arr.map((x, i) => { const n = asNumber(x, `${what}[${i}]`, line); if (!Number.isFinite(n)) throw new DslError(`fk_chain: '${what}[${i}]' non-finite`, line, 1, 'semantic'); return n; });
+}
+
+/**
+ * `fk_chain(origin, dir, up, lengths, pitchDegs, yawDegs, [rollDegs]) -> list`.
+ * Pure forward kinematics. Orthonormal right-handed frame (fwd=local+Z, right=local+X, up=local+Y).
+ * Per segment i: pitch about right, yaw about up, roll about fwd (degrees, order pitch->yaw->roll),
+ * then advance `J_{i+1} = J_i + fwd' * lengths[i]`. `J0==origin`. Length `k+1`. Re-orthonormalized.
+ */
+function evalFkChain(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  if (argExprs.length !== 6 && argExprs.length !== 7) throw new DslError(`fk_chain expects 6 or 7 args, got ${argExprs.length}`, line, col, 'semantic');
+  const origin = asVec3(evalValue(argExprs[0]!, callerVars, env, depth), 'fk_chain origin', line);
+  const dirV = asVec3(evalValue(argExprs[1]!, callerVars, env, depth), 'fk_chain dir', line);
+  const upV = asVec3(evalValue(argExprs[2]!, callerVars, env, depth), 'fk_chain up', line);
+  const lengths = asList(evalValue(argExprs[3]!, callerVars, env, depth), 'fk_chain lengths', line);
+  const k = lengths.length;
+  const pitch = numList(evalValue(argExprs[4]!, callerVars, env, depth), 'pitchDegs', k, line);
+  const yaw = numList(evalValue(argExprs[5]!, callerVars, env, depth), 'yawDegs', k, line);
+  const roll = argExprs.length === 7 ? numList(evalValue(argExprs[6]!, callerVars, env, depth), 'rollDegs', k, line) : null;
+  const lengthsN = lengths.map((x, i) => { const n = asNumber(x, `lengths[${i}]`, line); if (!Number.isFinite(n)) throw new DslError(`fk_chain: lengths[${i}] non-finite`, line, 1, 'semantic'); return n; });
+
+  // dir/up non-zero
+  const dlen = Math.hypot(dirV[0], dirV[1], dirV[2]);
+  const ulen = Math.hypot(upV[0], upV[1], upV[2]);
+  if (dlen < 1e-12) throw new DslError(`fk_chain: dir has zero length`, line, col, 'semantic');
+  if (ulen < 1e-12) throw new DslError(`fk_chain: up has zero length`, line, col, 'semantic');
+  const fwd0: [number, number, number] = [dirV[0] / dlen, dirV[1] / dlen, dirV[2] / dlen];
+  const upIn: [number, number, number] = [upV[0] / ulen, upV[1] / ulen, upV[2] / ulen];
+  // right = normalize(cross(up, fwd)) so that (right,up,fwd) is right-handed (right×up=fwd); reject collinear
+  let rx = upIn[1] * fwd0[2] - upIn[2] * fwd0[1];
+  let ry = upIn[2] * fwd0[0] - upIn[0] * fwd0[2];
+  let rz = upIn[0] * fwd0[1] - upIn[1] * fwd0[0];
+  const rlen = Math.hypot(rx, ry, rz);
+  if (rlen < 1e-9) throw new DslError(`fk_chain: dir and up are collinear (cross ~ 0)`, line, col, 'semantic');
+  rx /= rlen; ry /= rlen; rz /= rlen;
+  const right0: [number, number, number] = [rx, ry, rz];
+  // upN = cross(fwd, right) (orthonormal; equals the component of `up` perpendicular to `fwd`)
+  const upN0: [number, number, number] = [
+    fwd0[1] * rz - fwd0[2] * ry,
+    fwd0[2] * rx - fwd0[0] * rz,
+    fwd0[0] * ry - fwd0[1] * rx,
+  ];
+
+  let Q = qFromBasis(right0, upN0, fwd0);
+  const J: Array<[number, number, number]> = [[origin[0], origin[1], origin[2]]];
+  for (let i = 0; i < k; i++) {
+    // post-multiply by LOCAL-axis rotations: pitch about right, then yaw about the updated up,
+    // then roll about the updated fwd. (Using world axes here would double-apply Q.)
+    Q = qMul(Q, qAxis(LOCAL_X, pitch[i]!));
+    Q = qMul(Q, qAxis(LOCAL_Y, yaw[i]!));
+    Q = qMul(Q, qAxis(LOCAL_Z, roll ? roll[i]! : 0));
+    Q = qNorm(Q);
+    const fwdNew = qApply(Q, [0, 0, 1]);
+    const cur = J[J.length - 1]!;
+    const L = lengthsN[i]!;
+    J.push([cur[0] + fwdNew[0] * L, cur[1] + fwdNew[1] * L, cur[2] + fwdNew[2] * L]);
+  }
+  return listv(J.map((p) => vec3v(p[0], p[1], p[2])));
+}

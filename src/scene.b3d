@@ -1,350 +1,54 @@
-# Belle Epoque Catenary Suspension Bridge - B3D v4 (Complete Fixed)
+# ============================================================================
+# B3D v5.5 Polished White Marble Left Hand (Open Horizontal Receiving Pose)
+# ============================================================================
 
-mat limestone color:#d6cfc2 roughness:0.85
-mat marble color:#f2ede4 roughness:0.42
-mat cobble color:#726d66 roughness:0.92
-mat bronze color:#b38b4d roughness:0.30 metalness:0.88
-mat iron color:#3d434c roughness:0.45 metalness:0.78
-mat glass color:#f2f8fc opacity:0.32 roughness:0.10
-mat amber color:#ffc966 emissive:#ff9424 emissiveIntensity:3.4
-mat rock color:#6e675c roughness:0.95
+mat white_marble color:#f5f3ee roughness:0.15 metalness:0.02
 
-# ---------------------------------------------------------------------------
-# Pure helper curves
-# ---------------------------------------------------------------------------
-fn deckY(x) = 1.55 + 0.95*cos(x*90/14.5)
+# ----------------------------------------------------------------------------
+# 1. Articulated Finger & Thumb Skeletons (Reaching Left -X, Palm Up +Y)
+# ----------------------------------------------------------------------------
+let idx_pts: list = fk_chain(vec3(-0.46, 0.95, 0.32), normalize(vec3(-1.0, -0.05, -0.02)), vec3(0, -1, 0), [0.52, 0.34, 0.23], [6, 8, 8], [0, 0, 0])
+let mid_pts: list = fk_chain(vec3(-0.50, 0.93, 0.10), normalize(vec3(-1.0, -0.09, 0.00)), vec3(0, -1, 0), [0.58, 0.38, 0.25], [7, 10, 9], [0, 0, 0])
+let rng_pts: list = fk_chain(vec3(-0.46, 0.92, -0.12), normalize(vec3(-1.0, -0.11, 0.02)), vec3(0, -1, 0), [0.53, 0.34, 0.23], [9, 12, 10], [0, 0, 0])
+let pnk_pts: list = fk_chain(vec3(-0.40, 0.90, -0.33), normalize(vec3(-0.98, -0.13, 0.05)), vec3(0, -1, 0), [0.42, 0.27, 0.19], [12, 14, 12], [0, 0, 0])
+let thm_pts: list = fk_chain(vec3(-0.06, 1.20, 0.27), normalize(vec3(-0.86, 0.18, 0.46)), vec3(0, 1, 0), [0.30, 0.25, 0.19], [3, 4, 3], [-10, -14, -10])
 
-fn cableY(x) {
-  let ax = abs(x)
-  if ax <= 8.5 { return 3.80 + 5.65*(cosh(x/8.2)-1)/(cosh(8.5/8.2)-1) }
-  let u = (ax - 8.5)/6
-  return 9.45 + (2.60-9.45)*(cosh(1.6*u)-1)/(cosh(1.6)-1)
-}
+# ----------------------------------------------------------------------------
+# 2. Volumetric SDF Sculpture (Graceful Slanted Forearm -> Cupped Open Hand)
+# ----------------------------------------------------------------------------
+create sdf voxelSize:0.038 bounds:-1.80,-0.12,-0.55,2.65,1.70,0.68 padding:0.04 smoothIters:5 material:white_marble name:marble_hand_pose {
+  sdf_subtract smooth:0.052 {
+    sdf_union smooth:0.065 {
+      # Slanted forearm rising from bottom-right (+X) to wrist
+      sd_capsule a:vec3(2.25, 0.27, -0.02) b:vec3(0.44, 1.15, 0.00) radius:0.27 radiusB:0.185
 
-# ---------------------------------------------------------------------------
-# Classical tower column: plinth, fluted shaft, capital, pier head & saddle
-# ---------------------------------------------------------------------------
-struct TowerCore() {
-  lathe segments:40 material:limestone name:plinth {
-    point 0,0
-    point 0.62,0
-    point 0.62,0.10
-    point 0.70,0.10
-    point 0.70,0.18
-    point 0.58,0.22
-    point 0.54,0.22
-    point 0.54,0.58
-    point 0.62,0.60
-    point 0.62,0.66
-    point 0.50,0.70
-    point 0.48,0.90
-    point 0.44,0.95
-    point 0,0.95
-  }
-  verify_manifold plinth
+      # Graceful arched wrist bridge leading into thumb ridge
+      sd_capsule a:vec3(0.46, 1.15, 0.02) b:vec3(0.06, 1.22, 0.14) radius:0.165 radiusB:0.145
 
-  cylinder radiusTop:0.30 radiusBottom:0.38 height:7.25 radialSegments:24 heightSegments:28 material:marble name:column
-  at:0,4.575,0
-  subdivide level:1
-  for a in 0..360 step 30 {
-    for j in 0..16 {
-      let yy = -3.30 + j*0.44
-      sculpt mode:push at:cos(a)*0.34,yy,sin(a)*0.34 radius:0.15 strength:0.018 falloff:smooth
-    }
-  }
+      # Gently inclined oval palm (palm facing +Y, fingers extending -X)
+      sd_ellipsoid center:vec3(-0.04, 1.03, 0.00) radii:vec3(0.44, 0.135, 0.36) rot:0,0,13
 
-  lathe segments:32 material:marble name:capital {
-    point 0,0
-    point 0.30,0
-    point 0.30,0.05
-    point 0.42,0.09
-    point 0.48,0.16
-    point 0.50,0.22
-    point 0.50,0.26
-    point 0,0.26
-  }
-  at:0,8.20,0
+      # Knuckle arch bridge seated cleanly inside palm edge (avoids surface coincidence)
+      sd_capsule a:vec3(-0.42, 0.95, 0.29) b:vec3(-0.37, 0.90, -0.30) radius:0.095 radiusB:0.088
 
-  box width:0.86 height:0.74 depth:0.86 material:limestone name:pier_head
-  at:0,8.83,0
+      # Soft integrated thenar & hypothenar pads
+      sd_capsule a:vec3(0.24, 1.14, 0.14) b:vec3(-0.14, 1.16, 0.26) radius:0.120 radiusB:0.112
+      sd_capsule a:vec3(0.28, 1.05, -0.10) b:vec3(-0.36, 0.92, -0.30) radius:0.102 radiusB:0.095
 
-  box width:0.98 height:0.14 depth:0.98 material:marble name:pier_cornice
-  at:0,9.27,0
-
-  box width:0.42 height:0.14 depth:0.44 material:bronze name:saddle
-  at:0,9.41,0
-  anchor seat at:0,0.04,0 dir:0,1,0
-}
-
-# ---------------------------------------------------------------------------
-# Overhead open portal arch + bronze crest scroll
-# ---------------------------------------------------------------------------
-struct PortalArch() {
-  tube radius:0.26 radiusEnd:0.26 radialSegments:14 tubularSegments:48 material:limestone name:lintel {
-    for i in 0..=48 {
-      let t = i/48
-      point 0,bezier3(8.75,9.32,9.32,8.75,t),bezier3(-2.95,-1.6,1.6,2.95,t)
-    }
-  }
-
-  tube radius:0.065 radiusEnd:0.035 radialSegments:10 tubularSegments:28 material:bronze name:crest_p {
-    for i in 0..=28 {
-      let t = i/28
-      point 0,bezier3(9.14,9.88,9.82,9.22,t),bezier3(0.0,0.65,1.55,2.15,t)
-    }
-  }
-  mirror z
-}
-
-# ---------------------------------------------------------------------------
-# Sculpted riverbank anchor pier, grounded at y=0, seat at y=2.6
-# ---------------------------------------------------------------------------
-struct AnchorPier() {
-  lathe segments:32 material:limestone name:pier {
-    point 0,0
-    point 0.66,0
-    point 0.66,0.16
-    point 0.74,0.16
-    point 0.74,0.24
-    point 0.58,0.30
-    point 0.54,0.80
-    point 0.52,1.45
-    point 0.44,1.50
-    point 0.42,2.30
-    point 0.48,2.38
-    point 0.48,2.54
-    point 0.38,2.60
-    point 0,2.60
-  }
-  verify_manifold pier
-  cylinder radius:0.18 height:0.10 radialSegments:16 material:bronze name:cable_seat
-  at:0,2.55,0
-  anchor seat at:0,0.05,0 dir:0,1,0
-}
-
-# ---------------------------------------------------------------------------
-# Bronze portal suspension bracket
-# ---------------------------------------------------------------------------
-struct PortalBracket() {
-  cylinder radiusTop:0.09 radiusBottom:0.13 height:0.22 radialSegments:12 material:bronze name:stem
-  at:0,-0.11,0
-  anchor suspension at:0,-0.11,0 dir:0,-1,0
-}
-
-# ---------------------------------------------------------------------------
-# Hanging frosted-glass tulip lantern
-# ---------------------------------------------------------------------------
-struct PortalLantern() {
-  cylinder radius:0.028 height:0.52 radialSegments:10 material:bronze name:hang_rod
-  at:0,-0.26,0
-  anchor hook at:0,0.26,0 dir:0,1,0
-
-  lathe segments:24 material:bronze name:finial {
-    point 0,0
-    point 0.09,0.005
-    point 0.12,0.05
-    point 0.10,0.10
-    point 0.06,0.12
-    point 0,0.12
-  }
-  at:0,-0.58,0
-
-  lathe segments:32 material:glass name:glass_globe {
-    point 0,0
-    point 0.18,0.02
-    point 0.28,0.12
-    point 0.31,0.30
-    point 0.27,0.45
-    point 0.18,0.56
-    point 0.10,0.62
-    point 0,0.63
-  }
-  at:0,-1.15,0
-
-  sphere radius:0.11 widthSegments:20 heightSegments:12 material:amber name:bulb
-  at:0,-0.90,0
-
-  for a in 0..360 step 90 {
-    tube radius:0.022 radiusEnd:0.022 radialSegments:6 tubularSegments:20 material:bronze name:rib {
-      point cos(a)*0.33,-1.08,sin(a)*0.33
-      point cos(a)*0.36,-0.90,sin(a)*0.36
-      point cos(a)*0.31,-0.70,sin(a)*0.31
-      point cos(a)*0.21,-0.58,sin(a)*0.21
-    }
-    verify_mesh_apart rib bulb min:0.02
-    verify_mesh_apart rib glass_globe min:0.005
-  }
-
-  verify_manifold glass_globe
-  verify_inside bulb glass_globe margin:0.02
-  assert bulb.width < glass_globe.width * 0.65
-}
-
-# ---------------------------------------------------------------------------
-# Main bridge assembly
-# ---------------------------------------------------------------------------
-group bridge_structure {
-
-  # ---- four open twin-column portals at +/-8.5, +/-2.95 ----
-  TowerCore(name:tower_core)
-  at:8.5,0,2.95
-  mirror z
-  mirror x
-
-  # ---- open overhead portals + tie rods ----
-  group tower_portal {
-    PortalArch(name:arch_xp)
-    at:8.5,0,0
-    mirror x
-  }
-
-  cylinder radius:0.045 height:1 radialSegments:8 material:iron name:tie_xp
-  link_span tie_xp from at:8.5,8.58,-2.95 to at:8.5,8.58,2.95
-  cylinder radius:0.045 height:1 radialSegments:8 material:iron name:tie_xn
-  link_span tie_xn from at:-8.5,8.58,-2.95 to at:-8.5,8.58,2.95
-
-  # ---- gently arched cobble roadway ----
-  extrude depth:5 bevel:0.04 bevelSegments:2 steps:1 material:cobble name:deck {
-    for i in 0..=28 {
-      let x = -14.5 + i*29/28
-      point x,deckY(x)-0.42
-    }
-    for i in 0..=28 {
-      let x = 14.5 - i*29/28
-      point x,deckY(x)
-    }
-  }
-  at:0,0,-2.5
-
-  # ---- stepping stone abutments under the deck ends ----
-  box width:1.40 height:1.20 depth:5.20 material:limestone name:abutment_xp
-  at:13.8,0.60,0
-  box width:1.40 height:1.20 depth:5.20 material:limestone name:abutment_xn
-  at:-13.8,0.60,0
-
-  # ---- stepped abutment stairs down to ground ----
-  group stairs_xp {
-    for s in 0..5 {
-      let top = 1.55 - s*0.31
-      box width:0.30 height:top depth:4.60 material:cobble name:step
-      at:14.65+s*0.30,top/2,0
-    }
-  }
-  group stairs_xn {
-    for s in 0..5 {
-      let top = 1.55 - s*0.31
-      box width:0.30 height:top depth:4.60 material:cobble name:step
-      at:-14.65-s*0.30,top/2,0
-    }
-  }
-
-  # ---- marble curbs, iron handrails, slender balustrade posts ----
-  extrude depth:0.18 bevel:0.02 bevelSegments:1 steps:1 material:marble name:curb_p {
-    for i in 0..=28 {
-      let x = -14.5 + i*29/28
-      point x,deckY(x)
-    }
-    for i in 0..=28 {
-      let x = 14.5 - i*29/28
-      point x,deckY(x)+0.16
-    }
-  }
-  at:0,0,2.46
-  extrude depth:0.18 bevel:0.02 bevelSegments:1 steps:1 material:marble name:curb_n {
-    for i in 0..=28 {
-      let x = -14.5 + i*29/28
-      point x,deckY(x)
-    }
-    for i in 0..=28 {
-      let x = 14.5 - i*29/28
-      point x,deckY(x)+0.16
-    }
-  }
-  at:0,0,-2.46
-
-  tube radius:0.045 radiusEnd:0.045 radialSegments:8 tubularSegments:64 material:iron name:handrail_p {
-    for i in 0..=40 {
-      let x = -14.5 + i*29/40
-      point x,deckY(x)+0.95,2.55
-    }
-  }
-  tube radius:0.045 radiusEnd:0.045 radialSegments:8 tubularSegments:64 material:iron name:handrail_n {
-    for i in 0..=40 {
-      let x = -14.5 + i*29/40
-      point x,deckY(x)+0.95,-2.55
-    }
-  }
-
-  for i in 0..=18 {
-    let x = -13.5 + i*1.5
-    cylinder radius:0.035 height:1 radialSegments:6 material:iron name:post_p
-    link_span post_p from at:x,deckY(x)+0.16,2.55 to at:x,deckY(x)+0.95,2.55
-    cylinder radius:0.035 height:1 radialSegments:6 material:iron name:post_n
-    link_span post_n from at:x,deckY(x)+0.16,-2.55 to at:x,deckY(x)+0.95,-2.55
-  }
-
-  # ---- two sweeping under-deck bezier3 arch ribs ----
-  tube radius:0.12 radiusEnd:0.10 radialSegments:8 tubularSegments:40 material:iron name:rib_p {
-    for i in 0..=40 {
-      let t = i/40
-      point -14.5 + 29*t,bezier3(0.80,2.5065,2.5065,0.80,t),2.40
-    }
-  }
-  tube radius:0.12 radiusEnd:0.10 radialSegments:8 tubularSegments:40 material:iron name:rib_n {
-    for i in 0..=40 {
-      let t = i/40
-      point -14.5 + 29*t,bezier3(0.80,2.5065,2.5065,0.80,t),-2.40
-    }
-  }
-
-  # ---- true cosh() main cables aligned to z=+/-2.95 saddles ----
-  group main_cables {
-    tube radius:0.095 radiusEnd:0.095 radialSegments:10 tubularSegments:96 material:iron name:cable {
-      for i in 0..=96 {
-        let x = -14.5 + i*29/96
-        point x,cableY(x),0
+      # Articulated fingers + thumb (clean clearance, smooth curve)
+      sdf_union smooth:0.036 {
+        sd_chain points:idx_pts radii:[0.104, 0.091, 0.079, 0.067] smooth:0.026
+        sd_chain points:mid_pts radii:[0.109, 0.095, 0.083, 0.071] smooth:0.026
+        sd_chain points:rng_pts radii:[0.103, 0.089, 0.077, 0.067] smooth:0.026
+        sd_chain points:pnk_pts radii:[0.093, 0.081, 0.071, 0.061] smooth:0.026
+        sd_chain points:thm_pts radii:[0.140, 0.120, 0.104, 0.088] smooth:0.030
       }
     }
+
+    # Subtle palmar hollow on upper face (+Y)
+    sd_ellipsoid center:vec3(-0.08, 1.24, 0.02) radii:vec3(0.26, 0.11, 0.20) rot:0,0,12
   }
-  at:0,0,2.95
-
-  group main_cables_neg {
-    tube radius:0.095 radiusEnd:0.095 radialSegments:10 tubularSegments:96 material:iron name:cable {
-      for i in 0..=96 {
-        let x = -14.5 + i*29/96
-        point x,cableY(x),0
-      }
-    }
-  }
-  at:0,0,-2.95
-
-  # ---- transverse deck outrigger floorbeams + plumb vertical link_span suspenders ----
-  for i in 0..=10 {
-    let x = -7.5 + i*1.5
-    let ybeam = deckY(x) - 0.16
-    box width:0.16 height:0.16 depth:6.15 material:iron name:floorbeam
-    at:x,ybeam,0
-    for s in 0..2 {
-      let zc = 2.95 - 5.90*s
-      cylinder radius:0.032 height:1 radialSegments:6 material:iron name:susp
-      link_span susp from at:x,cableY(x),zc to at:x,ybeam+0.08,zc
-    }
-  }
-
-  # ---- four grounded anchor piers aligned to z=+/-2.95 ----
-  AnchorPier(name:anchor_pier)
-  at:14.5,0,2.95
-  mirror z
-  mirror x
-
-  # ---- two hanging frosted-glass portal lanterns linked under lintel ----
-  PortalBracket(name:bracket_xp)
-  at:8.5,9.02,0
-  PortalBracket(name:bracket_xn)
-  at:-8.5,9.02,0
-
-  PortalLantern(name:lantern_xp)
-  link lantern_xp.hang_rod.hook to bracket_xp.stem.suspension align:opposite
-  PortalLantern(name:lantern_xn)
-  link lantern_xn.hang_rod.hook to bracket_xn.stem.suspension align:opposite
 }
+
+verify_grounded marble_hand_pose
+verify_manifold marble_hand_pose

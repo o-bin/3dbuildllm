@@ -271,5 +271,76 @@ CLI INSPECTOR
     # or a strut: cylinder name:rod radius:0.01 height:1
     #            link_span rod from hook.body at:0,0,0 to ball.ball.at...   (auto mid + quat + axial scale)
 
+
+===================== B3D v5.5 (Volumetric SDF Kernel + Dyntopo/Remesh + Sculpt Brushes + FK Chains) =====================
+B3D v5.5 is 100% backward compatible with B3D v1..v5 (everything above keeps working; all 622 tests + 3 presets unchanged).
+SAFETY (additive): MAX_SDF_VOXELS=400000 (flat Float32Array; pre-checked before allocation), MAX_STROKE_STEPS=128,
+  MAX_TRIS_PER_NODE=150000, MAX_TOTAL_TRIS=300000 (unchanged); pure TS; no eval/new Function/Math.random/any; no WASM; no three-bvh-csg.
+
+VOLUMETRIC SDF (create sdf; src/geometry/sdf.ts)
+  create sdf [resolution:N | voxelSize:s] [bounds:auto | minX,minY,minZ,maxX,maxY,maxZ] [padding:p]
+             [smoothIters:n=3] [smooth:k=0] [blend:union|subtract|intersect] [material:...] [name:n] { ... }
+    inside { ... }: let, if/else, bounded for, push, fn calls + immutable SDF composition/emission statements.
+    default resolution:48; padding default 2*voxelSize + smooth k; bounds:auto conservative AABB; MAX_SDF_VOXELS pre-check.
+  PRIMITIVES (optional at:vec3|x,y,z / rot:rx,ry,rz / scale:s|vec3 or local coords; blend + smooth:k per-prim):
+    sd_sphere center:vec3 radius:float
+    sd_ellipsoid center:vec3 radii:vec3                      # exact Inigo Quilez ellipsoid bound (k1<1e-12 -> -min(r); p==c safe)
+    sd_box center:vec3 size:vec3 [round:float]
+    sd_capsule a:vec3 b:vec3 radius:float [radiusB:float]    # tapered round-cone (exact IQ sdRoundCone); a==b -> sphere; |r1-r2|>=|b-a| safe
+    sd_torus center:vec3 major:float minor:float [axis:x|y|z]
+    sd_cone a:vec3 b:vec3 rA:float rB:float                  # cone frustum (exact IQ sdCone)
+    sd_plane point:vec3 normal:vec3                          # half-space for slicing (unbounded; needs bounds/other shapes)
+    sd_chain points:list_of_vec3 radii:list_of_float|float [smooth:k]   # smooth tapered-capsule chain (uses fk_chain output!)
+    sd_mesh <existingNodeRef> [offset:float]                 # exact signed distance to existing closed mesh TriangleBVH; organic blending
+  CSG & SMOOTH BLENDING (nested combinator blocks OR sequential accumulator):
+    sdf_union [smooth:k] { ... }        # k==0 exact min; k>0 smin(a,b,k)=min(a,b) - h^2 k/4, h=max(k-|a-b|,0)/k
+    sdf_subtract [smooth:k] { base cut1 ... }   # first child minus rest; smooth subtract -smin(-d1,d2,k)
+    sdf_intersect [smooth:k] { ... }            # smooth intersect -smin(-d1,-d2,k)
+    sdf_displace strength:s scale:freq seed:n { ... }   # adds strength * valueNoise3(p*freq + seedOffset, seed)
+    flat sequential primitives accumulate via sdf_union; smooth:k on create sdf; per-primitive blend + smooth.
+  DUAL SURFACE NETS extraction: active cell min<=0 && max>0; edge crossings t=f_a/(f_a-f_b); average; 1-2 damped Newton
+    projection p<-p - clamp(f,±0.5h) * grad f/(|grad f|^2+eps); grad = central difference; dual quad per sign-changing edge;
+    split shorter diagonal; consistent + orientOutward (V>0); weld; drop collapsed; Taubin λ=0.5 μ=-0.53 (smoothIters);
+    analytical grad / welded normals; watertight outward indexed THREE.BufferGeometry; verify_manifold passes; standard MeshNode.
+
+BLENDER DYNTOPO + REMESH (src/geometry/remesh.ts)
+  remesh mode:isotropic targetLength:L [iterations:N=4] [project:true|false=true]    # Botsch-Kobbelt; mesh OR group
+    split >4/3 L (midpoint); collapse <4/5 L iff 2-manifold link condition |N(u) ∩ N(v)| == 2 (never pinch/bowtie; preserve boundary);
+    flip interior iff strictly decreases Σ|deg-6| (orientation-safe); tangential v'=v+α(I-nnᵀ)(c-v) + BVH projection to original TriangleBVH;
+    live adjacency + aliveVert/aliveTri; MAX_TRIS_PER_NODE; recompute; verify_manifold.
+  remesh mode:voxel voxelSize:s [smoothIters:N=3]    # Blender Voxel Remesh; mesh OR group; multi-mesh welding -> one unified watertight MeshNode;
+    combined union SDF min_i signed; Dual Surface Nets + Taubin; MAX_SDF_VOXELS/MAX_TRIS_PER_NODE pre-checks.
+  dyntopo enable:true|false [method:subdivide|collapse|subdivide_collapse=subdivide_collapse] [mode:constant|brush]
+        [detail:0.05 | resolution:20]    # local adaptive refinement on sculpt/sculpt_curve/sculpt_stroke; dyntopo flood = Detail Flood Fill
+    mode:constant L=detail (or 1/resolution); mode:brush L=detail*brushRadius; L>=1e-4; restrict triangles/edges dist<=radius*1.25;
+    enforce link condition + MAX_TRIS_PER_NODE. dyntopo flood ≡ remesh mode:isotropic.
+  SCULPTING LOOPS already compose (sculpt inside for; sculpt_stroke alias sculpt_curve).
+
+SCULPT BRUSHES (mesh; keep push/pull/smooth/pinch identical)
+  smooth iterations:n [mode:laplacian|taubin] [lambda:0.5] [mu:-0.53]    # default laplacian λ=0.5 (unchanged);
+    taubin alternating +λ/μ per iteration on welded co-located adjacency; volume-preserving.
+  sculpt mode:<...> at:vec3 radius:r strength:s falloff:smooth|linear [dir:vec3|dx,dy,dz] [symmetry:x|y|z]
+    existing: push (-N), pull (+N), smooth (Laplacian), pinch (toward at).
+    NEW Blender-style (snapshot; co-located groups; w=falloff; W=w*strength; N smooth group normal; n̄ weighted avg normal; c* weighted avg pos):
+      draw      Δ = n̄ * W                                  # smooth clay buildup along average weighted surface normal
+      inflate   Δ = N * W                                   # own smooth co-located normal; negative strength deflates
+      clay      Δ = n̄ * (strength - s) * w ; s=n̄·(c-c*)     # toward offset plane c* + n̄*strength as w->1, decays to 0 as w->0
+      crease    Δ = pinchDir*W + (-N)*W + lip ; lip=+N*0.25*W*4t(1-t)   # lateral pinch + deep inward carve + flanking lip
+      flatten   Δ = n̄ * (-s) * clamp(W,0,1)                 # toward weighted local best-fit plane (c*,n̄)
+      grab      Δ = dir * W                                 # requires dir; translate inside radius
+      snake_hook Δ = dir * W + dyntopo refinement along stretched region   # like grab + adaptive refinement when dyntopo enabled
+    symmetry:x|y|z mirrors brush across local x=0/y=0/z=0 in one statement (combined on snapshot).
+  sculpt_curve mode:<brushMode> points:list_of_vec3 radius:r strength:s [falloff] [steps:N] [symmetry:x|y|z]
+    (alias sculpt_stroke): CatmullRomCurve3 through points (>=2 vec3 else DslError); steps default
+      max(12, ceil(curveLen/(radius*0.35))) cap MAX_STROKE_STEPS=128; each sample projected onto mesh TriangleBVH
+      (closestPointOnTriangleBvh); local tangent dir for crease/grab/snake_hook; dyntopo refine + brush; total moved in SculptRecord.
+  sculpt moved 0 warning when 0; total moved recorded in SculptRecord.moved.
+
+FORWARD-KINEMATIC CHAINS (fk_chain builtin in expr.ts)
+  fk_chain(origin:vec3, dir:vec3, up:vec3, lengths:list, pitchDegs:list, yawDegs:list, [rollDegs:list]) -> list
+    returns list of vec3 [J0..Jk], len=lengths.length+1, J0==origin; matching list lengths; nonzero dir/up; reject collinear dir||up;
+    orthonormal right-handed frame (fwd=local+Z,right=local+X,up=local+Y); per segment pitch(about right)->yaw(about up)->roll(about fwd)
+    degrees; J_{i+1}=J_i + fwd' * lengths[i]; quaternion propagation + re-orthonormalization (no Euler accumulation); pure;
+    feeds sd_chain, tube, create loft, sculpt_curve. (degrees trig; not shadowable; fn name 'fk_chain' rejected.)
 ERRORS: syntax/semantic errors carry exact 1-based line + col. Output valid B3D only.
 `;

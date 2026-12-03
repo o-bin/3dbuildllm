@@ -6,7 +6,13 @@ export const MAX_TRIS_PER_NODE = 150_000;
 export const COLOCATED_EPSILON = 1e-5;
 
 export type DeformAxis = 'x' | 'y' | 'z';
-export type SculptMode = 'push' | 'pull' | 'smooth' | 'pinch';
+/**
+ * B3D v1-v5 `push|pull|smooth|pinch` + B3D v5.5 Blender-style brushes
+ * `draw|inflate|clay|crease|flatten|grab|snake_hook`. Superset; existing unchanged.
+ */
+export type SculptMode =
+  | 'push' | 'pull' | 'smooth' | 'pinch'
+  | 'draw' | 'inflate' | 'clay' | 'crease' | 'flatten' | 'grab' | 'snake_hook';
 export type Falloff = 'smooth' | 'linear';
 
 // ---------------- geometry basics ----------------
@@ -161,7 +167,16 @@ function midpointSplit(g: THREE.BufferGeometry): THREE.BufferGeometry {
 
 // ---------------- sculpt ----------------
 
-export interface SculptOpts { mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff; }
+export type SymmetryAxis = 'x' | 'y' | 'z';
+export interface SculptOpts {
+  mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff;
+  /** B3D v5.5 grab/snake_hook direction; `dir:vec3|dx,dy,dz`. */
+  dir?: THREE.Vector3;
+  /** B3D v5.5 symmetry mirror plane local `x=0`/`y=0`/`z=0`. */
+  symmetry?: SymmetryAxis;
+}
+
+interface BrushInstance { at: THREE.Vector3; dir?: THREE.Vector3; }
 
 export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
   g.computeVertexNormals();
@@ -171,6 +186,7 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
   const snapshot = new Float32Array(positions);
   const normalsAttr = g.getAttribute('normal');
   const normals = normalsAttr ? (normalsAttr.array as Float32Array) : new Float32Array(positions.length);
+  const groupCount = grouping.groups.length;
 
   const groupNormal = (gi: number): THREE.Vector3 => {
     const acc = new THREE.Vector3();
@@ -179,28 +195,92 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
     return acc.normalize();
   };
 
-  for (let gi = 0; gi < grouping.groups.length; gi++) {
-    const grp = grouping.groups[gi]!;
-    const center = groupCenter(snapshot, grp);
-    const dist = center.distanceTo(opts.at);
-    if (dist > opts.radius) continue;
-    const t = clamp01(dist / opts.radius);
-    const fall = opts.falloff === 'smooth' ? 1 - smoothstep(t) : 1 - t;
-    const w = fall * opts.strength;
-    if (Math.abs(w) < 1e-12) continue;
+  // accumulated per-group displacement (read snapshot; apply once) -> symmetry-safe
+  const accX = new Float32Array(groupCount);
+  const accY = new Float32Array(groupCount);
+  const accZ = new Float32Array(groupCount);
 
-    let dir: THREE.Vector3;
-    if (opts.mode === 'push') dir = groupNormal(gi).multiplyScalar(-1);
-    else if (opts.mode === 'pull') dir = groupNormal(gi);
-    else if (opts.mode === 'pinch') { dir = opts.at.clone().sub(center); if (dir.lengthSq() < 1e-20) dir.set(0, 0, 0); else dir.normalize(); }
-    else { // smooth
-      const avg = averageNeighborCenter(snapshot, grouping, adjacency, gi);
-      dir = avg.sub(center); // not normalized; scaled by w
-      const delta = dir.multiplyScalar(w);
-      applyDelta(positions, grp, delta);
-      continue;
+  // brush instances: primary + symmetry-mirrored (mirror plane local axis=0)
+  const instances: BrushInstance[] = [{ at: opts.at.clone(), ...(opts.dir ? { dir: opts.dir.clone() } : {}) }];
+  if (opts.symmetry) {
+    const mirrored = mirrorPoint(opts.at.clone(), opts.symmetry);
+    const mDir = opts.dir ? mirrorVecDir(opts.dir.clone(), opts.symmetry) : undefined;
+    instances.push({ at: mirrored, ...(mDir ? { dir: mDir } : {}) });
+  }
+
+  const isNewBrush =
+    opts.mode === 'draw' || opts.mode === 'inflate' || opts.mode === 'clay' ||
+    opts.mode === 'crease' || opts.mode === 'flatten' || opts.mode === 'grab' || opts.mode === 'snake_hook';
+
+  for (const inst of instances) {
+    // pre-scan affected groups for weighted average normal `n̄` + weighted avg position `c*`
+    let wSum = 0; let cxSum = 0; let cySum = 0; let czSum = 0;
+    const nAcc = new THREE.Vector3();
+    const affected: Array<{ gi: number; w: number; center: THREE.Vector3; N: THREE.Vector3 }> = [];
+    for (let gi = 0; gi < groupCount; gi++) {
+      const grp = grouping.groups[gi]!;
+      const center = groupCenter(snapshot, grp);
+      const dist = center.distanceTo(inst.at);
+      if (dist > opts.radius) continue;
+      const t = clamp01(dist / opts.radius);
+      const fall = opts.falloff === 'smooth' ? 1 - smoothstep(t) : 1 - t;
+      const w = fall; // falloff weight (without strength); W=w*strength applied later
+      const N = groupNormal(gi);
+      affected.push({ gi, w, center, N });
+      wSum += w; cxSum += w * center.x; cySum += w * center.y; czSum += w * center.z;
+      nAcc.add(N.clone().multiplyScalar(w));
     }
-    applyDelta(positions, grp, dir.multiplyScalar(w));
+    const cStar = new THREE.Vector3(wSum > 1e-12 ? cxSum / wSum : 0, wSum > 1e-12 ? cySum / wSum : 0, wSum > 1e-12 ? czSum / wSum : 0);
+    const nBar = nAcc.lengthSq() < 1e-20 ? new THREE.Vector3(0, 1, 0) : nAcc.normalize();
+
+    for (const { gi, w, center, N } of affected) {
+      const W = w * opts.strength; // falloff * strength
+      if (Math.abs(W) < 1e-12 && !isNewBrush) continue;
+      const mode = opts.mode;
+      let dx = 0; let dy = 0; let dz = 0;
+      if (mode === 'push') { const d = N.clone().multiplyScalar(-W); dx = d.x; dy = d.y; dz = d.z; }
+      else if (mode === 'pull') { const d = N.clone().multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z; }
+      else if (mode === 'pinch') {
+        const d = inst.at.clone().sub(center); if (d.lengthSq() < 1e-20) { d.set(0, 0, 0); } else d.normalize(); d.multiplyScalar(W);
+        dx = d.x; dy = d.y; dz = d.z;
+      } else if (mode === 'smooth') {
+        const avg = averageNeighborCenter(snapshot, grouping, adjacency, gi);
+        const d = avg.sub(center).multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z;
+      } else if (mode === 'draw') { const d = nBar.clone().multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z; }
+      else if (mode === 'inflate') { const d = N.clone().multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z; }
+      else if (mode === 'clay') {
+        // Δ = n̄ * (strength - s) * w ; s = dot(n̄, c - c*) ; -> toward c* + n̄*strength as w->1, decays as w->0
+        const s = nBar.dot(center.clone().sub(cStar));
+        const k = (opts.strength - s) * w;
+        const d = nBar.clone().multiplyScalar(k); dx = d.x; dy = d.y; dz = d.z;
+      } else if (mode === 'crease') {
+        // lateral pinch toward stroke center/tangent + deep inward -normal + subtle flanking lip
+        let pinch = inst.at.clone().sub(center); if (pinch.lengthSq() < 1e-20) pinch.set(0, 0, 0); else pinch.normalize();
+        if (inst.dir && inst.dir.lengthSq() > 1e-12) pinch = inst.dir.clone().normalize(); // tangent axis override
+        const t = clamp01(center.distanceTo(inst.at) / opts.radius);
+        const lip = 0.25 * W * 4 * t * (1 - t);
+        const d = pinch.multiplyScalar(W).add(N.clone().multiplyScalar(-W)).add(N.clone().multiplyScalar(lip));
+        dx = d.x; dy = d.y; dz = d.z;
+      } else if (mode === 'flatten') {
+        // Δ = n̄ * (-s) * clamp(W, 0, 1) ; s = dot(n̄, c - c*)
+        const s = nBar.dot(center.clone().sub(cStar));
+        const kk = -s * clamp(W, 0, 1);
+        const d = nBar.clone().multiplyScalar(kk); dx = d.x; dy = d.y; dz = d.z;
+      } else if (mode === 'grab' || mode === 'snake_hook') {
+        const dir = inst.dir ?? new THREE.Vector3(0, 0, 0);
+        const d = dir.clone().multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z;
+      }
+      accX[gi] = accX[gi]! + dx; accY[gi] = accY[gi]! + dy; accZ[gi] = accZ[gi]! + dz;
+    }
+  }
+
+  // apply accumulated deltas once (snapshot-based; seam-safe)
+  for (let gi = 0; gi < groupCount; gi++) {
+    const dx = accX[gi]!; const dy = accY[gi]!; const dz = accZ[gi]!;
+    if (dx === 0 && dy === 0 && dz === 0) continue;
+    const grp = grouping.groups[gi]!;
+    const delta = new THREE.Vector3(dx, dy, dz);
+    applyDelta(positions, grp, delta);
   }
   recompute(g);
   // count raw vertices whose position actually changed
@@ -211,6 +291,19 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
         Math.abs(positions[i + 2]! - snapshot[i + 2]!) > 1e-12) moved++;
   }
   return moved;
+}
+
+function clamp(x: number, lo: number, hi: number): number { return x < lo ? lo : x > hi ? hi : x; }
+
+/** B3D v5.5 symmetry: reflect a point across local `axis=0`. */
+function mirrorPoint(p: THREE.Vector3, axis: SymmetryAxis): THREE.Vector3 {
+  const out = p.clone();
+  if (axis === 'x') out.x = -out.x; else if (axis === 'y') out.y = -out.y; else out.z = -out.z;
+  return out;
+}
+/** B3D v5.5 symmetry: reflect a direction across local `axis=0`. */
+function mirrorVecDir(d: THREE.Vector3, axis: SymmetryAxis): THREE.Vector3 {
+  return mirrorPoint(d, axis);
 }
 
 function averageNeighborCenter(positions: ArrayLike<number>, grouping: Grouping, adjacency: Set<number>[], gi: number): THREE.Vector3 {
@@ -255,15 +348,24 @@ export function applyDisplace(g: THREE.BufferGeometry, strength: number, scale: 
   recompute(g);
 }
 
-// ---------------- smooth (Laplacian) ----------------
+// ---------------- smooth (Laplacian + B3D v5.5 Taubin) ----------------
 
-export function applySmooth(g: THREE.BufferGeometry, iterations: number): void {
+export type SmoothMode = 'laplacian' | 'taubin';
+/** Taubin λ (positive). */ export const TAUBIN_LAMBDA = 0.5;
+/** Taubin μ (negative). */ export const TAUBIN_MU = -0.53;
+
+/**
+ * B3D v1 `applySmooth(g,n)` unchanged (`mode:'laplacian'`, λ=0.5). B3D v5.5 `mode:'taubin'`
+ * applies alternating +λ / μ passes per iteration on welded co-located adjacency.
+ */
+export function applySmooth(g: THREE.BufferGeometry, iterations: number, mode: SmoothMode = 'laplacian', lambda = TAUBIN_LAMBDA, mu = TAUBIN_MU): void {
+  if (mode === 'taubin') { applyTaubin(g, iterations, lambda, mu); return; }
   const iters = Math.max(0, Math.floor(iterations));
   if (iters === 0) return;
   const positions = posArray(g);
   const grouping = groupColocated(positions);
   const adjacency = buildAdjacency(g, grouping);
-  const lambda = 0.5;
+  const lapW = 0.5; // existing laplacian weight
 
   for (let it = 0; it < iters; it++) {
     const snapshot = new Float32Array(positions);
@@ -271,10 +373,39 @@ export function applySmooth(g: THREE.BufferGeometry, iterations: number): void {
       const grp = grouping.groups[gi]!;
       const center = groupCenter(snapshot, grp);
       const avg = averageNeighborCenter(snapshot, grouping, adjacency, gi);
-      const target = center.clone().lerp(avg, lambda);
+      const target = center.clone().lerp(avg, lapW);
       const delta = target.sub(center);
       applyDelta(positions, grp, delta);
     }
+  }
+  recompute(g);
+}
+
+/** `lap(v)=c(v)-v`, `c(v)=avg(N(v))`. */
+function lapPass(positions: Float32Array, grouping: Grouping, adjacency: Set<number>[], weight: number): void {
+  const snapshot = new Float32Array(positions);
+  for (let gi = 0; gi < grouping.groups.length; gi++) {
+    const grp = grouping.groups[gi]!;
+    const center = groupCenter(snapshot, grp);
+    const avg = averageNeighborCenter(snapshot, grouping, adjacency, gi);
+    const delta = avg.sub(center).multiplyScalar(weight);
+    applyDelta(positions, grp, delta);
+  }
+}
+
+/**
+ * B3D v5.5 Taubin λ|μ volume-preserving smoothing. Per iteration: `v += λ·lap(v)` then `v += μ·lap(v)`.
+ * `λ=0.5, μ=-0.53`. Welded co-located adjacency (`groupColocated`,`COLOCATED_EPSILON`); seam-safe; hard edges kept.
+ */
+export function applyTaubin(g: THREE.BufferGeometry, iterations: number, lambda = TAUBIN_LAMBDA, mu = TAUBIN_MU): void {
+  const iters = Math.max(0, Math.floor(iterations));
+  if (iters === 0) { recompute(g); return; }
+  const positions = posArray(g);
+  const grouping = groupColocated(positions);
+  const adjacency = buildAdjacency(g, grouping);
+  for (let it = 0; it < iters; it++) {
+    lapPass(positions, grouping, adjacency, lambda); // +λ
+    lapPass(positions, grouping, adjacency, mu);     // μ
   }
   recompute(g);
 }

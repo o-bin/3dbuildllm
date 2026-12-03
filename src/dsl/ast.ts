@@ -128,9 +128,16 @@ export type ContractKind =
 export type LinkAlign = 'none' | 'opposite' | 'parallel';
 
 export type Axis = 'x' | 'y' | 'z';
-export type SculptMode = 'push' | 'pull' | 'smooth' | 'pinch';
+/**
+ * B3D v1-v5 `push|pull|smooth|pinch` + B3D v5.5 Blender-style brushes
+ * `draw|inflate|clay|crease|flatten|grab|snake_hook`. Superset; existing unchanged.
+ */
+export type SculptMode =
+  | 'push' | 'pull' | 'smooth' | 'pinch'
+  | 'draw' | 'inflate' | 'clay' | 'crease' | 'flatten' | 'grab' | 'snake_hook';
 export type Falloff = 'smooth' | 'linear';
 export type DeformType = 'taper' | 'twist' | 'bend';
+/** B3D v5.5 smooth mode. */ export type SmoothMode = 'laplacian' | 'taubin';
 
 export type PrimKind =
   | 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane'
@@ -171,9 +178,17 @@ export type Statement =
   | { kind: 'radial'; count: Expr; axis: Axis; line: number; col?: number }
   | { kind: 'subdivide'; level: Expr; line: number; col?: number }
   | { kind: 'sculpt'; params: Param[]; line: number; col?: number }
+  /** B3D v5.5 `sculpt_curve` / `sculpt_stroke`: surface-conforming sculpt along a Catmull-Rom curve. */
+  | ScultCurveStmt
+  /** B3D v5.5 `remesh mode:isotropic|voxel ...`. */
+  | RemeshStmt
+  /** B3D v5.5 `dyntopo ...`. */
+  | DyntopoStmt
   | { kind: 'displace'; params: Param[]; line: number; col?: number }
   | { kind: 'deform'; params: Param[]; line: number; col?: number }
-  | { kind: 'smooth'; iterations: Expr; line: number; col?: number }
+  | { kind: 'smooth'; iterations: Expr; line: number; col?: number;
+      /** B3D v5.5 `mode:laplacian|taubin`. */ mode?: SmoothMode;
+      /** Taubin λ. */ lambda?: Expr; /** Taubin μ. */ mu?: Expr }
   /** `if cond { ... } else if ... else { ... }`. */
   | { kind: 'if'; cond: Expr; then: Statement[]; else?: Statement[]; line: number; col: number }
   /** `for ident in start..end [step expr] { ... }` / `..=`. */
@@ -227,8 +242,8 @@ export type Statement =
   /** `arch_span ... from <refA> to <refB>`. */
   | ArchSpanStmt;
 
-/** B3D v5 `create` form. */
-export type CreateForm = 'mesh' | 'surface' | 'loft';
+/** B3D v5 `create` form + B3D v5.5 `sdf`. */
+export type CreateForm = 'mesh' | 'surface' | 'loft' | 'sdf';
 
 /** B3D v5 statement inside a `create { ... }` block. */
 export type CreateStmtInner =
@@ -266,6 +281,8 @@ export interface CreateStmt {
   capEnd?: boolean;
   params: Param[];
   block: CreateStmtInnerBlock;
+  /** B3D v5.5 `create sdf` block. */
+  sdfBlock?: SdfStmt[];
   line: number;
   col: number;
 }
@@ -285,4 +302,61 @@ export interface ArchSpanStmt {
   params: Param[];
   line: number;
   col: number;
+}
+
+// ===================== B3D v5.5 =====================
+
+/** B3D v5.5 `sculpt_curve` / `sculpt_stroke`. */
+export interface ScultCurveStmt {
+  kind: 'sculpt_curve';
+  params: Param[];
+  line: number;
+  col: number;
+}
+
+/** B3D v5.5 `remesh`. */
+export interface RemeshStmt {
+  kind: 'remesh';
+  params: Param[];
+  line: number;
+  col: number;
+}
+
+/** B3D v5.5 `dyntopo`. */
+export interface DyntopoStmt {
+  kind: 'dyntopo';
+  params: Param[];
+  /** `dyntopo flood`. */
+  flood?: boolean;
+  line: number;
+  col: number;
+}
+
+/** B3D v5.5 SDF primitive kinds. */
+export type SdfPrimKind =
+  | 'sd_sphere' | 'sd_ellipsoid' | 'sd_box' | 'sd_capsule' | 'sd_torus'
+  | 'sd_cone' | 'sd_plane' | 'sd_chain' | 'sd_mesh';
+
+/** B3D v5.5 SDF blend. */
+export type SdfBlend = 'union' | 'subtract' | 'intersect';
+
+/** B3D v5.5 immutable SDF statement. */
+export type SdfStmt =
+  | { kind: 'let'; name: string; expr: Expr; type?: DslType; line: number; col?: number }
+  | { kind: 'if'; cond: Expr; then: SdfStmt[]; else?: SdfStmt[]; line: number; col: number }
+  | { kind: 'for'; name: string; start: Expr; end: Expr; step?: Expr; inclusive: boolean; body: SdfStmt[]; line: number; col: number }
+  | { kind: 'push'; name: string; expr: Expr; line: number; col: number }
+  | { kind: 'prim'; prim: SdfPrimKind; params: Param[]; nodeRef?: VerifyRef; line: number; col: number }
+  | { kind: 'union'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'subtract'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'intersect'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'displace'; strength: Expr; scale: Expr; seed: Expr; children: SdfStmt[]; line: number; col: number };
+
+/** B3D v5.5 `dyntopo` settings on a `MeshNode`. */
+export interface DyntopoState {
+  enable: boolean;
+  method: 'subdivide' | 'collapse' | 'subdivide_collapse';
+  mode: 'constant' | 'brush';
+  detail: number;
+  resolution?: number;
 }

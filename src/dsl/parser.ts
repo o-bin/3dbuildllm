@@ -343,15 +343,66 @@ class Parser {
 
     // mesh modifiers
     if (word === 'subdivide') { this.next(); return { kind: 'subdivide', level: this.readLevelParam(), line, col }; }
-    if (word === 'sculpt') { this.next(); return { kind: 'sculpt', params: this.readParams(), line, col }; }
+    if (word === 'sculpt') { this.next(); return { kind: 'sculpt', params: this.readSculptParams(), line, col }; }
     if (word === 'displace') { this.next(); return { kind: 'displace', params: this.readParams(), line, col }; }
     if (word === 'deform') { this.next(); return { kind: 'deform', params: this.readParams(), line, col }; }
-    if (word === 'smooth') { this.next(); return { kind: 'smooth', iterations: this.readNamedNum('iterations', 1), line, col }; }
+    if (word === 'smooth') return this.parseSmooth(line, col);
+    // B3D v5.5 sculpt_curve / sculpt_stroke (surface-conforming sculpt along a curve)
+    if (word === 'sculpt_curve' || word === 'sculpt_stroke') { this.next(); return { kind: 'sculpt_curve', params: this.readParams(), line, col }; }
+    // B3D v5.5 remesh (mesh OR group)
+    if (word === 'remesh') { this.next(); return { kind: 'remesh', params: this.readParams(), line, col }; }
+    // B3D v5.5 dyntopo
+    if (word === 'dyntopo') return this.parseDyntopo(line, col);
 
     // NEW: user-defined struct call `Name(arg, k:expr, k=expr, name:ident, ...)`
     if (!KEYWORDS.has(word) && this.isSym('(', 1)) return this.parseStructCall(line, col);
 
     this.error(`unknown statement keyword '${word}'`, kw);
+  }
+
+  // ---- B3D v5.5 dyntopo ----
+  private parseDyntopo(line: number, col: number): Statement {
+    this.next(); // 'dyntopo'
+    // `dyntopo flood`
+    if (this.isKw('flood')) { this.next(); return { kind: 'dyntopo', params: [], flood: true, line, col }; }
+    const params = this.readParams();
+    return { kind: 'dyntopo', params, line, col };
+  }
+
+  // ---- B3D v5.5 smooth (Laplacian default + Taubin) ----
+  private parseSmooth(line: number, col: number): Statement {
+    this.next(); // 'smooth'
+    let bareIterations: Expr | undefined;
+    // existing `smooth n` / `smooth iterations:n`
+    if (this.peek().type === 'number' || this.isSym('(') || this.isSym('-') || this.isSym('+')) {
+      bareIterations = this.parseExpr();
+    }
+    const keyed: Param[] = [];
+    for (;;) {
+      const t = this.peek();
+      if (t.type !== 'ident') break;
+      if (!this.isSym(':', 1)) break;
+      const keyTok = this.next(); this.next(); // key ':'
+      keyed.push({ key: keyTok.value, value: this.readParamValue(keyTok.value), line: keyTok.line });
+    }
+    const findK = (name: string): Param | undefined => keyed.find((p) => p.key === name);
+    let iterations: Expr = { kind: 'num', value: 1 };
+    const iterP = findK('iterations');
+    if (iterP && iterP.value.kind === 'expr') iterations = iterP.value.expr;
+    else if (bareIterations) iterations = bareIterations;
+    const out: Statement = { kind: 'smooth', iterations, line, col };
+    const mode = findK('mode');
+    if (mode && mode.value.kind === 'ident') {
+      if (mode.value.value !== 'laplacian' && mode.value.value !== 'taubin') this.error(`smooth mode must be laplacian|taubin`, { type: 'ident', value: mode.value.value, line, col });
+      (out as { mode?: string }).mode = mode.value.value;
+    } else if (mode && mode.value.kind === 'expr' && mode.value.expr.kind === 'var') {
+      const v = mode.value.expr.name; if (v !== 'laplacian' && v !== 'taubin') this.error(`smooth mode must be laplacian|taubin`, { type: 'ident', value: v, line, col });
+      (out as { mode?: string }).mode = v;
+    }
+    const lambdaP = findK('lambda'); const muP = findK('mu');
+    if (lambdaP && lambdaP.value.kind === 'expr') (out as { lambda?: Expr }).lambda = lambdaP.value.expr;
+    if (muP && muP.value.kind === 'expr') (out as { mu?: Expr }).mu = muP.value.expr;
+    return out;
   }
 
   // ---- B3D v5: optional `:type` annotation ----
@@ -368,8 +419,8 @@ class Parser {
   private parseCreate(line: number, col: number): CreateStmt {
     this.next(); // 'create'
     const formTok = this.peek();
-    if (formTok.type !== 'ident' || (formTok.value !== 'mesh' && formTok.value !== 'surface' && formTok.value !== 'loft')) {
-      this.error(`expected 'mesh' | 'surface' | 'loft' after 'create'`, formTok);
+    if (formTok.type !== 'ident' || (formTok.value !== 'mesh' && formTok.value !== 'surface' && formTok.value !== 'loft' && formTok.value !== 'sdf')) {
+      this.error(`expected 'mesh' | 'surface' | 'loft' | 'sdf' after 'create'`, formTok);
     }
     const form = formTok.value as CreateForm;
     this.next();
@@ -396,6 +447,12 @@ class Parser {
       if (key === 'vClosed') { vClosed = this.readBoolValue(); continue; }
       if (key === 'capStart') { capStart = this.readBoolValue(); continue; }
       if (key === 'capEnd') { capEnd = this.readBoolValue(); continue; }
+      // B3D v5.5 create sdf `bounds:auto | minX,minY,minZ,maxX,maxY,maxZ`
+      if (form === 'sdf' && key === 'bounds') {
+        const t = this.peek();
+        if (t.type === 'ident' && t.value === 'auto') { this.next(); params.push({ key, value: { kind: 'ident', value: 'auto' }, line: keyTok.line }); continue; }
+        params.push({ key, value: { kind: 'vec', value: this.readVecN(6) }, line: keyTok.line }); continue;
+      }
       // material / inline / name -> reuse readParamValue
       params.push({ key, value: this.readParamValue(key), line: keyTok.line });
     }
@@ -403,6 +460,12 @@ class Parser {
     this.skipNl();
     this.expectSym('{');
     this.skipNl();
+    if (form === 'sdf') {
+      const sdfBlock = this.parseSdfBlock();
+      this.expectSym('}');
+      const base: CreateStmt = { kind: 'create', form, params, block: [], sdfBlock, line, col };
+      return base;
+    }
     const block = this.parseCreateBlock();
     this.expectSym('}');
 
@@ -802,6 +865,50 @@ class Parser {
     return { kind: 'expr', expr };
   }
 
+  /** B3D v5.5 sdf params: vector keys read as vec3. */
+  readSdfParams(): Param[] {
+    const params: Param[] = [];
+    const VEC_KEYS = new Set(['center','radii','size','a','b','point','normal','at','rot','scale']);
+    for (;;) {
+      const t = this.peek();
+      if (t.type !== 'ident') break;
+      if (!this.isSym(':', 1)) break;
+      const keyTok = this.next(); this.next(); // key ':'
+      const key = keyTok.value;
+      let value;
+      if (VEC_KEYS.has(key)) {
+        if (key === 'scale' && !this.commaMode()) {
+          // `scale:s | vec3`
+          const comps: Expr[] = [];
+          while (comps.length < 3 && this.isTightAtom(this.peek())) comps.push(this.parseAtom());
+          if (comps.length === 0) { const one = this.parseExpr(); value = { kind: 'vec' as const, value: [one, one, one] }; }
+          else if (comps.length === 1) value = { kind: 'vec' as const, value: [comps[0]!, comps[0]!, comps[0]!] };
+          else value = { kind: 'vec' as const, value: [...this.readVecN(3)] };
+        } else value = { kind: 'vec' as const, value: this.readVecN(3) };
+      } else value = this.readParamValue(key);
+      params.push({ key, value, line: keyTok.line });
+    }
+    return params;
+  }
+
+  /** B3D v5.5 sculpt params: `dir` accepts vec3|dx,dy,dz; `symmetry` ident; `mode`/`falloff` ident. */
+  readSculptParams(): Param[] {
+    const params: Param[] = [];
+    for (;;) {
+      const t = this.peek();
+      if (t.type !== 'ident') break;
+      if (!this.isSym(':', 1)) break;
+      const keyTok = this.next(); // key
+      this.next(); // ':'
+      const key = keyTok.value;
+      let value;
+      if (key === 'at' || key === 'dir') value = { kind: 'vec' as const, value: this.readVecN(3) };
+      else value = this.readParamValue(key);
+      params.push({ key, value, line: keyTok.line });
+    }
+    return params;
+  }
+
   // ---- vectors ----
   readVec3(): [Expr, Expr, Expr] { return this.readVec3OrSingle(); }
 
@@ -1048,13 +1155,6 @@ class Parser {
     // subdivide level:N  (or bare number)
     if (this.isKw('level') && this.isSym(':', 1)) { this.next(); this.next(); return this.parseExpr(); }
     return this.parseExpr();
-  }
-
-  private readNamedNum(name: string, dflt: number): Expr {
-    if (this.isKw(name) && this.isSym(':', 1)) { this.next(); this.next(); return this.parseExpr(); }
-    // bare number form
-    if (this.peek().type === 'number' || this.isSym('(') || this.isSym('-') || this.isSym('+')) return this.parseExpr();
-    return { kind: 'num', value: dflt };
   }
 
   private buildArray(params: Param[], line: number, col: number): Statement {
@@ -1445,7 +1545,104 @@ class Parser {
     }
     return base;
   }
+  // ===================== B3D v5.5 create sdf block =====================
+  private parseSdfBlock(): import('./ast').SdfStmt[] {
+    const out: import('./ast').SdfStmt[] = [];
+    this.skipNl();
+    while (!this.atEnd()) {
+      if (this.isSym('}')) break;
+      out.push(this.parseSdfStmt());
+      if (this.peek().type === 'nl') this.skipNl();
+    }
+    if (this.atEnd()) this.error(`unclosed '{' block`);
+    return out;
+  }
+
+  private parseSdfStmt(): import('./ast').SdfStmt {
+    const kw = this.peek();
+    if (kw.type !== 'ident') this.error(`expected sdf statement`, kw);
+    const line = kw.line; const col = kw.col;
+    const word = kw.value;
+    if (word === 'let') {
+      this.next();
+      const name = this.peek(); if (name.type !== 'ident') this.error(`expected variable name after 'let'`, name); this.next();
+      const type = this.readTypeAnnot(); this.expectSym('='); const expr = this.parseExpr();
+      const base = { kind: 'let' as const, name: name.value, expr, line, col };
+      return type === undefined ? base : { ...base, type };
+    }
+    if (word === 'push') { this.next(); const name = this.peek(); if (name.type !== 'ident') this.error(`expected list name after 'push'`, name); this.next(); return { kind: 'push', name: name.value, expr: this.parseExpr(), line, col }; }
+    if (word === 'if') return this.parseSdfIf(line, col);
+    if (word === 'for') {
+      this.next();
+      const nameTok = this.peek(); if (nameTok.type !== 'ident') this.error(`expected loop variable`, nameTok);
+      if (KEYWORDS.has(nameTok.value)) this.error(`loop variable collides with keyword`, nameTok);
+      const name = nameTok.value; this.next();
+      if (!this.isKw('in')) this.error(`expected 'in'`, this.peek()); this.next();
+      const start = this.parseExpr(); let inclusive = false;
+      if (this.isSym('..=')) { inclusive = true; this.next(); } else if (this.isSym('..')) { this.next(); } else this.error(`expected '..' or '..='`, this.peek());
+      const end = this.parseExpr(); let step: Expr | undefined; if (this.isKw('step')) { this.next(); step = this.parseExpr(); }
+      this.skipNl(); this.expectSym('{'); this.skipNl(); const body = this.parseSdfBlock(); this.expectSym('}');
+      return step === undefined ? { kind: 'for', name, start, end, inclusive, body, line, col } : { kind: 'for', name, start, end, step, inclusive, body, line, col };
+    }
+    if (word === 'sdf_union' || word === 'sdf_subtract' || word === 'sdf_intersect') {
+      this.next();
+      let smooth: Expr | undefined;
+      if (this.isKw('smooth') && this.isSym(':', 1)) { this.next(); this.next(); smooth = this.parseExpr(); }
+      else if (this.isKw('smooth') && (this.peek(1).type === 'number' || this.isSym('(', 1) || this.isSym('-', 1))) { this.next(); smooth = this.parseExpr(); }
+      this.skipNl(); this.expectSym('{'); this.skipNl(); const children = this.parseSdfBlock(); this.expectSym('}');
+      const kind = word === 'sdf_union' ? 'union' : word === 'sdf_subtract' ? 'subtract' : 'intersect';
+      return smooth === undefined ? { kind, children, line, col } : { kind, smooth, children, line, col };
+    }
+    if (word === 'sdf_displace') {
+      this.next();
+      let strength: Expr = { kind: 'num', value: 0 }; let scale: Expr = { kind: 'num', value: 1 }; let seed: Expr = { kind: 'num', value: 0 };
+      for (;;) {
+        const t = this.peek(); if (t.type !== 'ident' || !this.isSym(':', 1)) break;
+        const keyTok = this.next(); this.next(); const key = keyTok.value;
+        if (key === 'strength') strength = this.parseExpr();
+        else if (key === 'scale') scale = this.parseExpr();
+        else if (key === 'seed') seed = this.parseExpr();
+        else this.error(`unknown sdf_displace param '${key}'`, keyTok);
+      }
+      this.skipNl(); this.expectSym('{'); this.skipNl(); const children = this.parseSdfBlock(); this.expectSym('}');
+      return { kind: 'displace', strength, scale, seed, children, line, col };
+    }
+    if (SDF_PRIMS.has(word)) {
+      this.next();
+      if (word === 'sd_mesh') {
+        const nodeRef = this.readVerifyRef();
+        // `offset:float` scalar (not a vec3 key)
+        const params: Param[] = [];
+        for (;;) {
+          const t = this.peek(); if (t.type !== 'ident' || !this.isSym(':', 1)) break;
+          const keyTok = this.next(); this.next(); // key ':'
+          if (keyTok.value === 'offset') params.push({ key: 'offset', value: { kind: 'expr', expr: this.parseExpr() }, line: keyTok.line });
+          else this.error(`unknown sd_mesh param '${keyTok.value}'`, keyTok);
+        }
+        return { kind: 'prim', prim: 'sd_mesh', params, nodeRef, line, col };
+      }
+      if (word === 'sd_chain') { const params = this.readParams(); return { kind: 'prim', prim: 'sd_chain', params, line, col }; }
+      const params = this.readSdfParams();
+      return { kind: 'prim', prim: word as import('./ast').SdfPrimKind, params, line, col };
+    }
+    this.error(`unknown sdf statement '${word}'`, kw);
+  }
+
+  private parseSdfIf(line: number, col: number): import('./ast').SdfStmt {
+    this.next(); const cond = this.parseExpr();
+    this.skipNl(); this.expectSym('{'); this.skipNl(); const then = this.parseSdfBlock(); this.expectSym('}');
+    let elseBranch: import('./ast').SdfStmt[] | undefined; const savedPos = this.pos; this.skipNl();
+    if (this.isKw('else')) {
+      this.next();
+      if (this.isKw('if')) elseBranch = [this.parseSdfIf(this.peek().line, this.peek().col)];
+      else { this.skipNl(); this.expectSym('{'); this.skipNl(); elseBranch = this.parseSdfBlock(); this.expectSym('}'); }
+    } else this.pos = savedPos;
+    return elseBranch === undefined ? { kind: 'if', cond, then, line, col } : { kind: 'if', cond, then, else: elseBranch, line, col };
+  }
+
 }
+
+const SDF_PRIMS = new Set<string>(["sd_sphere","sd_ellipsoid","sd_box","sd_capsule","sd_torus","sd_cone","sd_plane","sd_chain","sd_mesh"]);
 
 const KEYWORDS = new Set<string>([
   'let', 'mat', 'material', 'group',
@@ -1466,6 +1663,8 @@ const KEYWORDS = new Set<string>([
   'push', 'create', 'arch_span',
   'vert', 'tri', 'quad', 'ring', 'from', 'to',
   'ground',
+  // B3D v5.5
+  'sculpt_curve', 'sculpt_stroke', 'remesh', 'dyntopo', 'flood',
 ]);
 
 function findParam(params: Param[], key: string): Param | undefined {
