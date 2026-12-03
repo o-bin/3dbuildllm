@@ -275,6 +275,16 @@ class Parser {
       const tol = this.readNamedExprOpt('tol', { kind: 'num', value: 0.01 });
       return { kind: 'verify_no_duplicates', node, tol, line, col };
     }
+    if (word === 'verify_single_component') {
+      this.next();
+      const node = this.readVerifyRef();
+      return { kind: 'verify_single_component', node, line, col };
+    }
+    if (word === 'verify_no_self_intersect') {
+      this.next();
+      const node = this.readVerifyRef();
+      return { kind: 'verify_no_self_intersect', node, line, col };
+    }
 
     // ---------------- B3D v4: active kinematic assembly ----------------
     // link <sourceRef> to <targetRef> [align:none|opposite|parallel]
@@ -452,6 +462,11 @@ class Parser {
         const t = this.peek();
         if (t.type === 'ident' && t.value === 'auto') { this.next(); params.push({ key, value: { kind: 'ident', value: 'auto' }, line: keyTok.line }); continue; }
         params.push({ key, value: { kind: 'vec', value: this.readVecN(6) }, line: keyTok.line }); continue;
+      }
+      // B3D v5.6e create sdf `resolution:auto`
+      if (form === 'sdf' && key === 'resolution') {
+        const t = this.peek();
+        if (t.type === 'ident' && t.value === 'auto') { this.next(); params.push({ key, value: { kind: 'ident', value: 'auto' }, line: keyTok.line }); continue; }
       }
       // material / inline / name -> reuse readParamValue
       params.push({ key, value: this.readParamValue(key), line: keyTok.line });
@@ -1607,6 +1622,30 @@ class Parser {
       this.skipNl(); this.expectSym('{'); this.skipNl(); const children = this.parseSdfBlock(); this.expectSym('}');
       return { kind: 'displace', strength, scale, seed, children, line, col };
     }
+    // ---- B3D v5.6e combinators (NOT top-level KEYWORDS) ----
+    if (word === 'sdf_mirror' || word === 'sdf_shell' || word === 'sdf_round' || word === 'sdf_offset') {
+      this.next();
+      let axis: Axis = 'x'; let smooth: Expr | undefined; let thickness: Expr = { kind: 'num', value: 0 };
+      let radius: Expr = { kind: 'num', value: 0 }; let amount: Expr = { kind: 'num', value: 0 };
+      for (;;) {
+        const t = this.peek(); if (t.type !== 'ident' || !this.isSym(':', 1)) break;
+        const keyTok = this.next(); this.next(); const key = keyTok.value;
+        if (key === 'axis') {
+          const ax = this.peek();
+          if (ax.type !== 'ident' || !AXES.has(ax.value as Axis)) this.error(`sdf_mirror axis must be x|y|z`, ax);
+          axis = ax.value as Axis; this.next();
+        } else if (key === 'smooth') { smooth = this.parseExpr(); }
+        else if (key === 'thickness') { thickness = this.parseExpr(); }
+        else if (key === 'radius') { radius = this.parseExpr(); }
+        else if (key === 'amount') { amount = this.parseExpr(); }
+        else this.error(`unknown ${word} param '${key}'`, keyTok);
+      }
+      this.skipNl(); this.expectSym('{'); this.skipNl(); const children = this.parseSdfBlock(); this.expectSym('}');
+      if (word === 'sdf_mirror') return smooth === undefined ? { kind: 'mirror', axis, children, line, col } : { kind: 'mirror', axis, smooth, children, line, col };
+      if (word === 'sdf_shell') return { kind: 'shell', thickness, children, line, col };
+      if (word === 'sdf_round') return { kind: 'round', radius, children, line, col };
+      return { kind: 'offset', amount, children, line, col };
+    }
     if (SDF_PRIMS.has(word)) {
       this.next();
       if (word === 'sd_mesh') {
@@ -1621,7 +1660,7 @@ class Parser {
         }
         return { kind: 'prim', prim: 'sd_mesh', params, nodeRef, line, col };
       }
-      if (word === 'sd_chain') { const params = this.readParams(); return { kind: 'prim', prim: 'sd_chain', params, line, col }; }
+      if (word === 'sd_chain' || word === 'sd_curve') { const params = this.readParams(); return { kind: 'prim', prim: word, params, line, col }; }
       const params = this.readSdfParams();
       return { kind: 'prim', prim: word as import('./ast').SdfPrimKind, params, line, col };
     }
@@ -1642,7 +1681,7 @@ class Parser {
 
 }
 
-const SDF_PRIMS = new Set<string>(["sd_sphere","sd_ellipsoid","sd_box","sd_capsule","sd_torus","sd_cone","sd_plane","sd_chain","sd_mesh"]);
+const SDF_PRIMS = new Set<string>(["sd_sphere","sd_ellipsoid","sd_box","sd_capsule","sd_torus","sd_cone","sd_plane","sd_chain","sd_mesh","sd_curve"]);
 
 const KEYWORDS = new Set<string>([
   'let', 'mat', 'material', 'group',
@@ -1659,6 +1698,8 @@ const KEYWORDS = new Set<string>([
   'link', 'link_span',
   'verify_manifold', 'verify_connected', 'verify_mesh_apart', 'verify_inside',
   'verify_symmetric', 'verify_upright', 'verify_no_duplicates',
+  // B3D v5.6e organic coherence verifiers
+  'verify_single_component', 'verify_no_self_intersect',
   // B3D v5
   'push', 'create', 'arch_span',
   'vert', 'tri', 'quad', 'ring', 'from', 'to',

@@ -122,7 +122,10 @@ export type ContractKind =
   | 'verify_inside'
   | 'verify_symmetric'
   | 'verify_upright'
-  | 'verify_no_duplicates';
+  | 'verify_no_duplicates'
+  // ---- B3D v5.6e organic coherence verifiers ----
+  | 'verify_single_component'
+  | 'verify_no_self_intersect';
 
 /** B3D v4 `link` alignment mode. */
 export type LinkAlign = 'none' | 'opposite' | 'parallel';
@@ -232,6 +235,10 @@ export type Statement =
   | { kind: 'verify_upright'; node: VerifyRef; maxTilt: Expr; line: number; col: number }
   /** `verify_no_duplicates <groupOrScene> [tol:expr]`. */
   | { kind: 'verify_no_duplicates'; node: VerifyRef; tol: Expr; line: number; col: number }
+  /** B3D v5.6e `verify_single_component <node>`. */
+  | { kind: 'verify_single_component'; node: VerifyRef; line: number; col: number }
+  /** B3D v5.6e `verify_no_self_intersect <node>`. */
+  | { kind: 'verify_no_self_intersect'; node: VerifyRef; line: number; col: number }
   /** `link <sourceRef> to <targetRef> [align:none|opposite|parallel]`. */
   | { kind: 'link'; source: VerifyRef; target: VerifyRef; align: LinkAlign; line: number; col: number }
   /** `link_span <barNode> from <refA> to <refB> [axis:x|y|z]`. */
@@ -335,7 +342,8 @@ export interface DyntopoStmt {
 /** B3D v5.5 SDF primitive kinds. */
 export type SdfPrimKind =
   | 'sd_sphere' | 'sd_ellipsoid' | 'sd_box' | 'sd_capsule' | 'sd_torus'
-  | 'sd_cone' | 'sd_plane' | 'sd_chain' | 'sd_mesh';
+  | 'sd_cone' | 'sd_plane' | 'sd_chain' | 'sd_mesh'
+  | 'sd_curve';
 
 /** B3D v5.5 SDF blend. */
 export type SdfBlend = 'union' | 'subtract' | 'intersect';
@@ -350,7 +358,12 @@ export type SdfStmt =
   | { kind: 'union'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
   | { kind: 'subtract'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
   | { kind: 'intersect'; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
-  | { kind: 'displace'; strength: Expr; scale: Expr; seed: Expr; children: SdfStmt[]; line: number; col: number };
+  | { kind: 'displace'; strength: Expr; scale: Expr; seed: Expr; children: SdfStmt[]; line: number; col: number }
+  // ---- B3D v5.6e combinators (NOT top-level KEYWORDS) ----
+  | { kind: 'mirror'; axis: Axis; smooth?: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'shell'; thickness: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'round'; radius: Expr; children: SdfStmt[]; line: number; col: number }
+  | { kind: 'offset'; amount: Expr; children: SdfStmt[]; line: number; col: number };
 
 /** B3D v5.5 `dyntopo` settings on a `MeshNode`. */
 export interface DyntopoState {

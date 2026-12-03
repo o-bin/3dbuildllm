@@ -108,7 +108,12 @@ function main(): void {
     console.log(`contracts: ${passed} passed, ${failed} failed`);
     if (failed > 0) {
       for (const c of contracts) {
-        if (!c.passed) console.log(`  FAILED ${c.kind} L${c.line}:C${c.col}: ${c.message}`);
+        if (!c.passed) {
+          console.log(`  FAILED ${c.kind} L${c.line}:C${c.col}: ${c.message}`);
+          // B3D v5.6e: surface world-space defect location cleanly when present (message keeps `at (x,y,z)`)
+          const m = /at \(([^)]+)\)/.exec(c.message);
+          if (m) console.log(`    defect at (${m[1]})`);
+        }
       }
       process.exitCode = 1;
     }

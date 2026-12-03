@@ -174,6 +174,8 @@ export interface SculptOpts {
   dir?: THREE.Vector3;
   /** B3D v5.5 symmetry mirror plane local `x=0`/`y=0`/`z=0`. */
   symmetry?: SymmetryAxis;
+  /** B3D v5.6e anti-overshoot: cap per-group displacement to `radius*0.75` + pinch toward `at`. default true. */
+  clamp?: boolean;
 }
 
 interface BrushInstance { at: THREE.Vector3; dir?: THREE.Vector3; }
@@ -241,7 +243,9 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
       if (mode === 'push') { const d = N.clone().multiplyScalar(-W); dx = d.x; dy = d.y; dz = d.z; }
       else if (mode === 'pull') { const d = N.clone().multiplyScalar(W); dx = d.x; dy = d.y; dz = d.z; }
       else if (mode === 'pinch') {
-        const d = inst.at.clone().sub(center); if (d.lengthSq() < 1e-20) { d.set(0, 0, 0); } else d.normalize(); d.multiplyScalar(W);
+        const d = inst.at.clone().sub(center); const distToCenter = d.length(); if (distToCenter < 1e-10) { d.set(0, 0, 0); } else d.normalize(); d.multiplyScalar(W);
+        // anti-overshoot: never move past `inst.at` (<= center.distanceTo(inst.at)); independent of `clamp`
+        const maxMove = distToCenter; if (d.length() > maxMove && d.length() > 1e-12) d.setLength(maxMove);
         dx = d.x; dy = d.y; dz = d.z;
       } else if (mode === 'smooth') {
         const avg = averageNeighborCenter(snapshot, grouping, adjacency, gi);
@@ -256,7 +260,13 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
       } else if (mode === 'crease') {
         // lateral pinch toward stroke center/tangent + deep inward -normal + subtle flanking lip
         let pinch = inst.at.clone().sub(center); if (pinch.lengthSq() < 1e-20) pinch.set(0, 0, 0); else pinch.normalize();
-        if (inst.dir && inst.dir.lengthSq() > 1e-12) pinch = inst.dir.clone().normalize(); // tangent axis override
+        // tangent (`dir`/curve tangent): project it OUT; pinch perpendicular toward the stroke ridge
+        if (inst.dir && inst.dir.lengthSq() > 1e-12) {
+          const tAxis = inst.dir.clone().normalize();
+          const toCenter = inst.at.clone().sub(center);
+          pinch = toCenter.clone().sub(tAxis.clone().multiplyScalar(toCenter.dot(tAxis)));
+          if (pinch.lengthSq() < 1e-20) pinch.set(0, 0, 0); else pinch.normalize();
+        }
         const t = clamp01(center.distanceTo(inst.at) / opts.radius);
         const lip = 0.25 * W * 4 * t * (1 - t);
         const d = pinch.multiplyScalar(W).add(N.clone().multiplyScalar(-W)).add(N.clone().multiplyScalar(lip));
@@ -275,9 +285,16 @@ export function applySculpt(g: THREE.BufferGeometry, opts: SculptOpts): number {
   }
 
   // apply accumulated deltas once (snapshot-based; seam-safe)
+  // B3D v5.6e anti-overshoot: cap per-group displacement to `radius*0.75` isotropically
+  const clampEnabled = opts.clamp !== false;
+  const cap = opts.radius * 0.75;
   for (let gi = 0; gi < groupCount; gi++) {
-    const dx = accX[gi]!; const dy = accY[gi]!; const dz = accZ[gi]!;
+    let dx = accX[gi]!; let dy = accY[gi]!; let dz = accZ[gi]!;
     if (dx === 0 && dy === 0 && dz === 0) continue;
+    if (clampEnabled) {
+      const mag = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (mag > cap && mag > 1e-12) { const s = cap / mag; dx *= s; dy *= s; dz *= s; }
+    }
     const grp = grouping.groups[gi]!;
     const delta = new THREE.Vector3(dx, dy, dz);
     applyDelta(positions, grp, delta);

@@ -1,4 +1,5 @@
 import type { BinOp, DslType, Expr, FnDef, FnStmt, NodeProp, StructParam, UnaryOp } from './ast';
+import * as THREE from 'three';
 import { DslError } from './errors';
 import { hash as noiseHash, noise1, noise3 as noise3d } from '../geometry/noise';
 
@@ -274,6 +275,9 @@ export const BUILTINS: Readonly<Record<string, Builtin>> = {
   float: { minArity: 1, maxArity: 1, fn: () => 0 },// dispatched in evalValue
   // ---- B3D v5.5 forward-kinematic chain (handled in callValue; cannot be shadowed) ----
   fk_chain: { minArity: 6, maxArity: 7, fn: () => 0 }, // dispatched in callValue
+  // ---- B3D v5.6e pure kinematic orientation helpers (handled in callValue; cannot be shadowed) ----
+  segment_rot: { minArity: 2, maxArity: 3, fn: () => 0 }, // dispatched in callValue
+  fk_frames: { minArity: 6, maxArity: 7, fn: () => 0 }, // dispatched in callValue
 };
 
 /** Set of builtin names (used by the parser for call resolution + reserved call-position names). */
@@ -387,6 +391,8 @@ function negate(v: DslValue, _op: UnaryOp): DslValue {
 function callValue(name: string, argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
   // ---- B3D v5 value-level builtins ----
   if (name === 'fk_chain') return evalFkChain(argExprs, callerVars, env, line, col, depth);
+  if (name === 'segment_rot') return evalSegmentRot(argExprs, callerVars, env, line, col, depth);
+  if (name === 'fk_frames') return evalFkFrames(argExprs, callerVars, env, line, col, depth);
   if (name === 'vec3') return evalVec3Builtin(argExprs, callerVars, env, line, col, depth);
   if (name === 'len') {
     if (argExprs.length !== 1) throw new DslError(`'len' expects 1 arg, got ${argExprs.length}`, line, col, 'semantic');
@@ -413,7 +419,7 @@ function callValue(name: string, argExprs: Expr[], callerVars: VarMap, env: FnEn
 
   // ---- existing closed scalar allowlist ----
   const b = BUILTINS[name];
-  if (b && name !== 'fk_chain' && name !== 'vec3' && name !== 'dot' && name !== 'cross' && name !== 'length' && name !== 'distance' && name !== 'normalize' && name !== 'len' && name !== 'int' && name !== 'float') {
+  if (b && name !== 'fk_chain' && name !== 'segment_rot' && name !== 'fk_frames' && name !== 'vec3' && name !== 'dot' && name !== 'cross' && name !== 'length' && name !== 'distance' && name !== 'normalize' && name !== 'len' && name !== 'int' && name !== 'float') {
     if (argExprs.length < b.minArity || argExprs.length > b.maxArity) {
       const want = b.maxArity === Infinity ? `${b.minArity}+` : b.minArity === b.maxArity ? `${b.minArity}` : `${b.minArity}..${b.maxArity}`;
       throw new DslError(`'${name}' expects ${want} args, got ${argExprs.length}`, line, col, 'semantic');
@@ -790,7 +796,45 @@ function evalFkChain(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: num
   const yaw = numList(evalValue(argExprs[5]!, callerVars, env, depth), 'yawDegs', k, line);
   const roll = argExprs.length === 7 ? numList(evalValue(argExprs[6]!, callerVars, env, depth), 'rollDegs', k, line) : null;
   const lengthsN = lengths.map((x, i) => { const n = asNumber(x, `lengths[${i}]`, line); if (!Number.isFinite(n)) throw new DslError(`fk_chain: lengths[${i}] non-finite`, line, 1, 'semantic'); return n; });
+  const frames = fkFrames(origin, dirV, upV, lengthsN, pitch, yaw, roll, line, col);
+  return listv(frames.map((f) => vec3v(f.pos[0], f.pos[1], f.pos[2])));
+}
 
+/** B3D v5.6e `fk_frames(...)`. */
+function evalFkFrames(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  if (argExprs.length !== 6 && argExprs.length !== 7) throw new DslError(`fk_frames expects 6 or 7 args, got ${argExprs.length}`, line, col, 'semantic');
+  const origin = asVec3(evalValue(argExprs[0]!, callerVars, env, depth), 'fk_frames origin', line);
+  const dirV = asVec3(evalValue(argExprs[1]!, callerVars, env, depth), 'fk_frames dir', line);
+  const upV = asVec3(evalValue(argExprs[2]!, callerVars, env, depth), 'fk_frames up', line);
+  const lengths = asList(evalValue(argExprs[3]!, callerVars, env, depth), 'fk_frames lengths', line);
+  const k = lengths.length;
+  const pitch = numList(evalValue(argExprs[4]!, callerVars, env, depth), 'pitchDegs', k, line);
+  const yaw = numList(evalValue(argExprs[5]!, callerVars, env, depth), 'yawDegs', k, line);
+  const roll = argExprs.length === 7 ? numList(evalValue(argExprs[6]!, callerVars, env, depth), 'rollDegs', k, line) : null;
+  const lengthsN = lengths.map((x, i) => { const n = asNumber(x, `lengths[${i}]`, line); if (!Number.isFinite(n)) throw new DslError(`fk_frames: lengths[${i}] non-finite`, line, 1, 'semantic'); return n; });
+  const frames = fkFrames(origin, dirV, upV, lengthsN, pitch, yaw, roll, line, col);
+  return listv(frames.map((f) => listv([vec3v(f.pos[0], f.pos[1], f.pos[2]), vec3v(f.fwd[0], f.fwd[1], f.fwd[2]), vec3v(f.up[0], f.up[1], f.up[2]), vec3v(f.right[0], f.right[1], f.right[2])])));
+}
+
+interface FkFrame { pos: [number, number, number]; right: [number, number, number]; up: [number, number, number]; fwd: [number, number, number]; }
+
+/**
+ * Shared quaternion propagation for `fk_chain` + `fk_frames`. Orthonormal right-handed frame
+ * (fwd=+Z, right=+X, up=+Y); per segment pitch(right)->yaw(up)->roll(fwd) degrees; advance
+ * `J_{i+1}=J_i+fwd*L`; re-orthonormalized. Returns `k+1` frames `[pos,right,up,fwd]`.
+ */
+function fkFrames(
+  origin: readonly [number, number, number],
+  dirV: readonly [number, number, number],
+  upV: readonly [number, number, number],
+  lengthsN: number[],
+  pitch: number[],
+  yaw: number[],
+  roll: number[] | null,
+  line: number,
+  col: number,
+): FkFrame[] {
+  const k = lengthsN.length;
   // dir/up non-zero
   const dlen = Math.hypot(dirV[0], dirV[1], dirV[2]);
   const ulen = Math.hypot(upV[0], upV[1], upV[2]);
@@ -806,7 +850,6 @@ function evalFkChain(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: num
   if (rlen < 1e-9) throw new DslError(`fk_chain: dir and up are collinear (cross ~ 0)`, line, col, 'semantic');
   rx /= rlen; ry /= rlen; rz /= rlen;
   const right0: [number, number, number] = [rx, ry, rz];
-  // upN = cross(fwd, right) (orthonormal; equals the component of `up` perpendicular to `fwd`)
   const upN0: [number, number, number] = [
     fwd0[1] * rz - fwd0[2] * ry,
     fwd0[2] * rx - fwd0[0] * rz,
@@ -814,18 +857,54 @@ function evalFkChain(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: num
   ];
 
   let Q = qFromBasis(right0, upN0, fwd0);
-  const J: Array<[number, number, number]> = [[origin[0], origin[1], origin[2]]];
+  const frames: FkFrame[] = [{ pos: [origin[0], origin[1], origin[2]], right: right0, up: upN0, fwd: fwd0 }];
+  const cur0 = frames[0]!.pos;
+  let cur: [number, number, number] = [cur0[0], cur0[1], cur0[2]];
   for (let i = 0; i < k; i++) {
-    // post-multiply by LOCAL-axis rotations: pitch about right, then yaw about the updated up,
-    // then roll about the updated fwd. (Using world axes here would double-apply Q.)
     Q = qMul(Q, qAxis(LOCAL_X, pitch[i]!));
     Q = qMul(Q, qAxis(LOCAL_Y, yaw[i]!));
     Q = qMul(Q, qAxis(LOCAL_Z, roll ? roll[i]! : 0));
     Q = qNorm(Q);
     const fwdNew = qApply(Q, [0, 0, 1]);
-    const cur = J[J.length - 1]!;
+    const upNew = qApply(Q, [0, 1, 0]);
+    const rightNew = qApply(Q, [1, 0, 0]);
     const L = lengthsN[i]!;
-    J.push([cur[0] + fwdNew[0] * L, cur[1] + fwdNew[1] * L, cur[2] + fwdNew[2] * L]);
+    cur = [cur[0] + fwdNew[0] * L, cur[1] + fwdNew[1] * L, cur[2] + fwdNew[2] * L];
+    frames.push({ pos: [cur[0], cur[1], cur[2]], right: rightNew, up: upNew, fwd: fwdNew });
   }
-  return listv(J.map((p) => vec3v(p[0], p[1], p[2])));
+  return frames;
+}
+
+const SEGMENT_ROT_EPS = 1e-9;
+const LOCAL_Y_V3 = new THREE.Vector3(0, 1, 0);
+
+/** B3D v5.6e `segment_rot(a,b,[up])`. Minimal XYZ-Euler (degrees) mapping local +Y onto normalize(b-a). */
+function evalSegmentRot(argExprs: Expr[], callerVars: VarMap, env: FnEnv, line: number, col: number, depth: number): DslValue {
+  if (argExprs.length !== 2 && argExprs.length !== 3) throw new DslError(`segment_rot expects 2 or 3 args, got ${argExprs.length}`, line, col, 'semantic');
+  const a = asVec3(evalValue(argExprs[0]!, callerVars, env, depth), 'segment_rot a', line);
+  const b = asVec3(evalValue(argExprs[1]!, callerVars, env, depth), 'segment_rot b', line);
+  const d = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  const dlen = d.length();
+  if (!(dlen >= SEGMENT_ROT_EPS)) throw new DslError(`segment_rot: |b - a| < 1e-9`, line, col, 'semantic');
+  const dN = d.clone().multiplyScalar(1 / dlen);
+  let m: THREE.Matrix4;
+  if (argExprs.length === 3) {
+    const up = asVec3(evalValue(argExprs[2]!, callerVars, env, depth), 'segment_rot up', line);
+    const upV = new THREE.Vector3(up[0], up[1], up[2]);
+    if (upV.length() < SEGMENT_ROT_EPS) throw new DslError(`segment_rot: |up| < 1e-9`, line, col, 'semantic');
+    // orthonormal basis: Y=dN, Z=normalize(up - dN(dN·up)), X=Y×Z
+    const z = upV.clone().sub(dN.clone().multiplyScalar(upV.dot(dN)));
+    if (z.length() < SEGMENT_ROT_EPS) throw new DslError(`segment_rot: up collinear with (b - a)`, line, col, 'semantic');
+    z.normalize();
+    const x = dN.clone().cross(z).normalize();
+    // re-orthogonalize Z against X,Y
+    const zFinal = x.clone().cross(dN).normalize();
+    m = new THREE.Matrix4().makeBasis(x, dN, zFinal);
+  } else {
+    // minimal rotation aligning +Y -> dN
+    const q = new THREE.Quaternion().setFromUnitVectors(LOCAL_Y_V3, dN);
+    m = new THREE.Matrix4().makeRotationFromQuaternion(q);
+  }
+  const e = new THREE.Euler().setFromRotationMatrix(m, 'XYZ');
+  return vec3v(e.x * RAD, e.y * RAD, e.z * RAD);
 }

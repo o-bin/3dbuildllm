@@ -78,6 +78,15 @@ export interface ManifoldReport {
   collapsedTris: number;
   signedVolume: number;
   nonFinite: boolean;
+  /** B3D v5.6e spatial diagnostics (optional; keeps existing fields intact). */
+  openEdges?: number;
+  nonManifoldEdges?: number;
+  degenerateTris?: number;
+  componentCount?: number;
+  /** world-space centroid of located defects; `undefined` when `ok` or no locatable defect. */
+  defectCenter?: THREE.Vector3;
+  /** world-space AABB around located defects; `undefined` when `ok` or no locatable defect. */
+  defectBBox?: AABB;
 }
 
 /**
@@ -88,10 +97,17 @@ export interface ManifoldReport {
 export function manifoldReport(mesh: SceneNode, worldMatrix: THREE.Matrix4): ManifoldReport {
   const issues: string[] = [];
   let validTris = 0; let collapsedTris = 0; let signedVolume = 0;
+  let degenerateTris = 0;
   const nonFinite = mesh.kind === 'mesh' ? meshHasNonFinite(mesh.geometry) : true;
   if (nonFinite) issues.push('non-finite (NaN/Infinity) vertex positions');
 
+  // B3D v5.6e spatial defects (world-space); collapsed poles are NOT defects
+  const defectPoints: THREE.Vector3[] = [];
+  const addDefect = (p: THREE.Vector3): void => { defectPoints.push(p.clone()); };
   const edgeCount = new Map<string, number>();
+  const edgePos = new Map<string, [THREE.Vector3, THREE.Vector3]>();
+  const triKeys: Array<[string, string, string]> = [];
+
   if (mesh.kind === 'mesh' && !nonFinite) {
     const wm = worldMatrix;
     const pos = mesh.geometry.getAttribute('position');
@@ -121,23 +137,36 @@ export function manifoldReport(mesh: SceneNode, worldMatrix: THREE.Matrix4): Man
       // degenerate area < 1e-10 on distinct-vertex triangles (local + world)
       const localArea = triArea(la, lb, lc);
       const worldArea = triArea(wa, wb, wc);
-      if (localArea < DEGENERATE_AREA || worldArea < DEGENERATE_AREA) issues.push(`degenerate triangle (area ${Math.min(localArea, worldArea).toExponential(3)} < ${DEGENERATE_AREA})`);
+      if (localArea < DEGENERATE_AREA || worldArea < DEGENERATE_AREA) {
+        issues.push(`degenerate triangle (area ${Math.min(localArea, worldArea).toExponential(3)} < ${DEGENERATE_AREA})`);
+        degenerateTris++;
+        addDefect(triCenter3(wa, wb, wc)); // distinct-vertex degenerate (not a collapsed pole)
+      }
 
       // signed tetrahedron volume contribution
       signedVolume += dot(wa, cross(wb, wc)) / 6;
 
       // undirected edge counting (1e-5 quantized positions)
-      const edges: Array<[string, string]> = [[ka, kb], [kb, kc], [kc, ka]];
-      for (const [e0, e1] of edges) {
+      const edges: Array<[string, string, THREE.Vector3, THREE.Vector3]> = [
+        [ka, kb, wa, wb], [kb, kc, wb, wc], [kc, ka, wc, wa],
+      ];
+      for (const [e0, e1, p0, p1] of edges) {
         const k = e0 < e1 ? `${e0}|${e1}` : `${e1}|${e0}`;
         edgeCount.set(k, (edgeCount.get(k) ?? 0) + 1);
+        if (!edgePos.has(k)) edgePos.set(k, [p0.clone(), p1.clone()]);
       }
+      triKeys.push([ka, kb, kc]);
     }
   }
 
   if (validTris === 0) issues.push('no valid triangles');
-  let badEdges = 0;
+  let badEdges = 0; let openEdges = 0; let nonManifoldEdges = 0;
   for (const n of edgeCount.values()) if (n !== 2) badEdges++;
+  // deterministic defect order: scan edges in insertion order
+  for (const [k, n] of edgeCount) {
+    if (n === 1) { openEdges++; const e = edgePos.get(k); if (e) addDefect(midpoint(e[0], e[1])); }
+    else if (n > 2) { nonManifoldEdges++; const e = edgePos.get(k); if (e) addDefect(midpoint(e[0], e[1])); }
+  }
   if (badEdges > 0) issues.push(`not watertight: ${badEdges} undirected edge(s) not shared by exactly 2 faces`);
   if (validTris > 0 && !(signedVolume > 0)) issues.push(`non-positive signed volume (V=${signedVolume.toExponential(3)}; inside-out / inverted winding)`);
 
@@ -145,7 +174,37 @@ export function manifoldReport(mesh: SceneNode, worldMatrix: THREE.Matrix4): Man
   const seen = new Set<string>(); const uniq: string[] = [];
   for (const s of issues) { if (!seen.has(s)) { seen.add(s); uniq.push(s); } }
 
-  return { ok: uniq.length === 0, issues: uniq, validTris, collapsedTris, signedVolume, nonFinite };
+  const componentCount = countComponents(triKeys);
+  const ok = uniq.length === 0;
+  const result: ManifoldReport = { ok, issues: uniq, validTris, collapsedTris, signedVolume, nonFinite, openEdges, nonManifoldEdges, degenerateTris, componentCount };
+  // only expose defect location when something is actually wrong; collapsed poles never count
+  if (!ok && defectPoints.length > 0) {
+    const center = new THREE.Vector3();
+    const bbMin = new THREE.Vector3(Infinity, Infinity, Infinity); const bbMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+    for (const p of defectPoints) { center.add(p); bbMin.min(p); bbMax.max(p); }
+    center.multiplyScalar(1 / defectPoints.length);
+    result.defectCenter = center;
+    result.defectBBox = { min: bbMin, max: bbMax };
+  }
+  return result;
+}
+
+function triCenter3(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3): THREE.Vector3 { return new THREE.Vector3((a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3); }
+function midpoint(a: THREE.Vector3, b: THREE.Vector3): THREE.Vector3 { return new THREE.Vector3((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2); }
+
+/** edge-connected triangle component count over quantized triangle key triples. */
+function countComponents(triKeys: Array<[string, string, string]>): number {
+  const n = triKeys.length; if (n === 0) return 0;
+  const parent = Array.from({ length: n }, (_, i) => i);
+  const find = (x: number): number => { while (parent[x] !== x) { parent[x] = parent[parent[x]!]!; x = parent[x]!; } return x; };
+  const union = (a: number, b: number): void => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[ra] = rb; };
+  const edgeToTri = new Map<string, number>();
+  const key = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  for (let t = 0; t < n; t++) {
+    const [ka, kb, kc] = triKeys[t]!;
+    for (const k of [key(ka, kb), key(kb, kc), key(kc, ka)]) { const prev = edgeToTri.get(k); if (prev !== undefined) union(prev, t); else edgeToTri.set(k, t); }
+  }
+  const roots = new Set<number>(); for (let t = 0; t < n; t++) roots.add(find(t)); return roots.size;
 }
 
 // ---------------- triangle/triangle (B3D v4 verify_mesh_apart / verify_inside) ----------------
@@ -311,6 +370,55 @@ export function triTriDistSq(t1: WorldTri, t2: WorldTri): number {
 
 export interface AABB { min: THREE.Vector3; max: THREE.Vector3; }
 
+/** B3D v5.6e connected component of a mesh (world-space). */
+export interface MeshComponent { triCount: number; center: THREE.Vector3; bbox: AABB; }
+
+/**
+ * B3D v5.6e: group a `MeshNode`'s triangles into connected components by shared quantized
+ * vertices (`EDGE_QUANT=1e-5`) via Union-Find. World-space. Collapsed-pole / degenerate
+ * triangles (<3 distinct quantized keys) are ignored. Returns per-component `{triCount, center, bbox}`.
+ */
+export function meshConnectedComponents(mesh: SceneNode, worldMatrix: THREE.Matrix4): MeshComponent[] {
+  const tris = meshWorldTriangles(mesh, worldMatrix);
+  const n = tris.length; if (n === 0) return [];
+  const keys: Array<[string, string, string]> = [];
+  const centroids: THREE.Vector3[] = [];
+  const mins: THREE.Vector3[] = []; const maxs: THREE.Vector3[] = [];
+  const validTriIdx: number[] = [];
+  for (let t = 0; t < n; t++) {
+    const tr = tris[t]!;
+    const ka = qKey(tr.a); const kb = qKey(tr.b); const kc = qKey(tr.c);
+    if (ka === kb || kb === kc || kc === ka) continue; // collapsed pole / degenerate
+    if (triArea(tr.a, tr.b, tr.c) < DEGENERATE_AREA) continue; // degenerate triangle
+    keys.push([ka, kb, kc]);
+    centroids.push(triCenter3(tr.a, tr.b, tr.c));
+    mins.push(new THREE.Vector3(Math.min(tr.a.x, tr.b.x, tr.c.x), Math.min(tr.a.y, tr.b.y, tr.c.y), Math.min(tr.a.z, tr.b.z, tr.c.z)));
+    maxs.push(new THREE.Vector3(Math.max(tr.a.x, tr.b.x, tr.c.x), Math.max(tr.a.y, tr.b.y, tr.c.y), Math.max(tr.a.z, tr.b.z, tr.c.z)));
+    validTriIdx.push(t);
+  }
+  const m = keys.length; if (m === 0) return [];
+  const parent = Array.from({ length: m }, (_, i) => i);
+  const find = (x: number): number => { while (parent[x] !== x) { parent[x] = parent[parent[x]!]!; x = parent[x]!; } return x; };
+  const union = (a: number, b: number): void => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[ra] = rb; };
+  const edgeKey = (a: string, b: string): string => (a < b ? `${a}|${b}` : `${b}|${a}`);
+  const edgeToTri = new Map<string, number>();
+  for (let t = 0; t < m; t++) {
+    const [ka, kb, kc] = keys[t]!;
+    for (const k of [edgeKey(ka, kb), edgeKey(kb, kc), edgeKey(kc, ka)]) { const prev = edgeToTri.get(k); if (prev !== undefined) union(prev, t); else edgeToTri.set(k, t); }
+  }
+  const byRoot = new Map<number, number[]>();
+  for (let t = 0; t < m; t++) { const r = find(t); const arr = byRoot.get(r); if (arr) arr.push(t); else byRoot.set(r, [t]); }
+  const out: MeshComponent[] = [];
+  for (const members of byRoot.values()) {
+    const center = new THREE.Vector3();
+    const bbMin = new THREE.Vector3(Infinity, Infinity, Infinity); const bbMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+    for (const t of members) { center.add(centroids[t]!); bbMin.min(mins[t]!); bbMax.max(maxs[t]!); }
+    center.multiplyScalar(1 / members.length);
+    out.push({ triCount: members.length, center, bbox: { min: bbMin, max: bbMax } });
+  }
+  return out;
+}
+
 export function triAABB(t: WorldTri): AABB {
   const min = new THREE.Vector3(Math.min(t.a.x, t.b.x, t.c.x), Math.min(t.a.y, t.b.y, t.c.y), Math.min(t.a.z, t.b.z, t.c.z));
   const max = new THREE.Vector3(Math.max(t.a.x, t.b.x, t.c.x), Math.max(t.a.y, t.b.y, t.c.y), Math.max(t.a.z, t.b.z, t.c.z));
@@ -414,6 +522,51 @@ function buildBVH(items: Array<{ t: WorldTri; bb: AABB }>, idxs: number[] = item
   return { bb, left, right };
 }
 function centerComp(bb: AABB, axis: number): number { return ((bb.min.getComponent(axis) + bb.max.getComponent(axis)) / 2); }
+/** B3D v5.6e self-intersection scan result. */
+export interface SelfIntersectionResult { count: number; firstCenter?: THREE.Vector3; }
+
+/**
+ * B3D v5.6e: `meshSelfIntersections(tris)`. BVH broadphase over overlapping triangle AABBs
+ * (`aabbOverlap(bb1, bb2, 1e-7)`); skip `j<=i`; skip pairs sharing any quantized vertex (`qKey`);
+ * skip collapsed-pole / degenerate triangles (area `< DEGENERATE_AREA`, `<3` distinct keys);
+ * `triTriIntersect`. Stops early on first hit (`count=1`, `firstCenter` = midpoint of triangle
+ * centroids) to stay fast; `{count:0}` when clean.
+ */
+export function meshSelfIntersections(tris: WorldTri[]): SelfIntersectionResult {
+  // filter valid (non-collapsed, non-degenerate) triangles
+  const valid: WorldTri[] = [];
+  const vKeys: Array<[string, string, string]> = [];
+  for (const t of tris) {
+    const ka = qKey(t.a); const kb = qKey(t.b); const kc = qKey(t.c);
+    if (ka === kb || kb === kc || kc === ka) continue; // collapsed pole
+    if (triArea(t.a, t.b, t.c) < DEGENERATE_AREA) continue; // degenerate
+    valid.push(t); vKeys.push([ka, kb, kc]);
+  }
+  const n = valid.length; if (n < 2) return { count: 0 };
+  const bvh = buildTriangleBVH(valid);
+  const cand = new Set<number>();
+  const sharesVertex = (i: number, j: number): boolean => {
+    const A = vKeys[i]!; const B = vKeys[j]!;
+    return A[0] === B[0] || A[0] === B[1] || A[0] === B[2] || A[1] === B[0] || A[1] === B[1] || A[1] === B[2] || A[2] === B[0] || A[2] === B[1] || A[2] === B[2];
+  };
+  for (let i = 0; i < n; i++) {
+    const ti = valid[i]!; const bb1 = triAABB(ti);
+    cand.clear();
+    queryBVH(bvh.root, expandAABB(bb1, 1e-7), cand);
+    for (const j of cand) {
+      if (j <= i) continue;
+      if (sharesVertex(i, j)) continue;
+      const tj = valid[j]!; const bb2 = triAABB(tj);
+      if (!aabbOverlap(bb1, bb2, 1e-7)) continue;
+      if (triTriIntersect(ti, tj)) {
+        const ci = triCenter3(ti.a, ti.b, ti.c); const cj = triCenter3(tj.a, tj.b, tj.c);
+        return { count: 1, firstCenter: midpoint(ci, cj) };
+      }
+    }
+  }
+  return { count: 0 };
+}
+
 function queryBVH(node: BVHNode, q: AABB, out: Set<number>): void {
   if (!aabbOverlap(node.bb, q, 0)) return;
   if (node.tris) { for (const t of node.tris) out.add(t); return; }
@@ -642,6 +795,51 @@ export function closestPointOnTriangleBvh(p: THREE.Vector3, bvh: TriangleBVH): T
     }
   }
   return bestPoint;
+}
+
+/** result of `closestTriangleOnBvh`. */
+export interface ClosestTriangle { point: THREE.Vector3; normal: THREE.Vector3; distSq: number; }
+
+/**
+ * B3D v5.6e: BVH-accelerated closest point on a triangle soup + the closest triangle's
+ * normalized face normal + squared distance. Best-first traversal (same as `closestPointOnTriangleBvh`);
+ * O(log T), no per-triangle BVH. Degenerate/empty -> `(0,1,0)` normal.
+ */
+export function closestTriangleOnBvh(p: THREE.Vector3, bvh: TriangleBVH): ClosestTriangle {
+  if (bvh.items.length === 0) return { point: p.clone(), normal: new THREE.Vector3(0, 1, 0), distSq: Infinity };
+  let best = Infinity;
+  let bestPoint = p.clone();
+  let bestNormal = new THREE.Vector3(0, 1, 0);
+  const queue: Array<{ node: BVHNode; lower: number }> = [{ node: bvh.root, lower: aabbDistanceSq(p, bvh.root.bb) }];
+  while (queue.length > 0) {
+    let bestIdx = 0;
+    for (let i = 1; i < queue.length; i++) if (queue[i]!.lower < queue[bestIdx]!.lower) bestIdx = i;
+    const item = queue.splice(bestIdx, 1)[0]!;
+    if (item.lower > best + POINT_MESH_EPS) continue;
+    const node = item.node;
+    if (node.tris) {
+      for (const i of node.tris) {
+        const t = bvh.items[i]!.t;
+        const cp = closestPointOnTriangle(p, t);
+        const d2 = p.distanceToSquared(cp);
+        if (d2 < best) {
+          best = d2; bestPoint = cp;
+          const n = cross(sub(t.b, t.a), sub(t.c, t.a));
+          if (n.lengthSq() < 1e-20) bestNormal.set(0, 1, 0); else bestNormal = n.normalize();
+        }
+      }
+      continue;
+    }
+    if (node.left) {
+      const lower = aabbDistanceSq(p, node.left.bb);
+      if (lower <= best + POINT_MESH_EPS) queue.push({ node: node.left, lower });
+    }
+    if (node.right) {
+      const lower = aabbDistanceSq(p, node.right.bb);
+      if (lower <= best + POINT_MESH_EPS) queue.push({ node: node.right, lower });
+    }
+  }
+  return { point: bestPoint, normal: bestNormal, distSq: best };
 }
 
 /**

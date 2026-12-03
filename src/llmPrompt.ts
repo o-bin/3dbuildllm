@@ -278,10 +278,14 @@ SAFETY (additive): MAX_SDF_VOXELS=400000 (flat Float32Array; pre-checked before 
   MAX_TRIS_PER_NODE=150000, MAX_TOTAL_TRIS=300000 (unchanged); pure TS; no eval/new Function/Math.random/any; no WASM; no three-bvh-csg.
 
 VOLUMETRIC SDF (create sdf; src/geometry/sdf.ts)
-  create sdf [resolution:N | voxelSize:s] [bounds:auto | minX,minY,minZ,maxX,maxY,maxZ] [padding:p]
+  create sdf [resolution:N | resolution:auto | voxelSize:s] [bounds:auto | minX,minY,minZ,maxX,maxY,maxZ] [padding:p]
              [smoothIters:n=3] [smooth:k=0] [blend:union|subtract|intersect] [material:...] [name:n] { ... }
     inside { ... }: let, if/else, bounded for, push, fn calls + immutable SDF composition/emission statements.
-    default resolution:48; padding default 2*voxelSize + smooth k; bounds:auto conservative AABB; MAX_SDF_VOXELS pre-check.
+    default resolution:48; padding default 2*voxelSize + cumulative smooth margin (nested k summed); bounds:auto conservative AABB;
+    resolution:auto picks the finest voxelSize whose padded grid stays <= 360000 samples (< MAX_SDF_VOXELS=400000);
+    explicit oversized voxelSize/resolution still throws DslError referencing MAX_SDF_VOXELS.
+    diagnostics (warnings): grid-boundary clipping (except explicit sd_plane cuts), disconnected surface islands, voxelSize > 0.85*smallest feature radius.
+    sdf_intersect bounds = intersection of all bounded children (sd_plane ignored); sdfAABB(sd_plane) alone still needs bounds.
   PRIMITIVES (optional at:vec3|x,y,z / rot:rx,ry,rz / scale:s|vec3 or local coords; blend + smooth:k per-prim):
     sd_sphere center:vec3 radius:float
     sd_ellipsoid center:vec3 radii:vec3                      # exact Inigo Quilez ellipsoid bound (k1<1e-12 -> -min(r); p==c safe)
@@ -298,9 +302,12 @@ VOLUMETRIC SDF (create sdf; src/geometry/sdf.ts)
     sdf_intersect [smooth:k] { ... }            # smooth intersect -smin(-d1,-d2,k)
     sdf_displace strength:s scale:freq seed:n { ... }   # adds strength * valueNoise3(p*freq + seedOffset, seed)
     flat sequential primitives accumulate via sdf_union; smooth:k on create sdf; per-primitive blend + smooth.
-  DUAL SURFACE NETS extraction: active cell min<=0 && max>0; edge crossings t=f_a/(f_a-f_b); average; 1-2 damped Newton
-    projection p<-p - clamp(f,±0.5h) * grad f/(|grad f|^2+eps); grad = central difference; dual quad per sign-changing edge;
-    split shorter diagonal; consistent + orientOutward (V>0); weld; drop collapsed; Taubin λ=0.5 μ=-0.53 (smoothIters);
+  DUAL SURFACE NETS extraction: active cell min<=0 && max>0; edge crossings t=f_a/(f_a-f_b); average;
+    1-2 normalized Newton steps p<-p - clamp(f/|grad|,±0.35h)*(grad/|grad|), skipped when |grad|<1e-3;
+    strict cell-bounds clamp + monotonic acceptance (|f_new| <= |f|+1e-7); grad = central difference;
+    dual quad per sign-changing edge; shorter diagonal with degeneracy fallback; outer-face clipping detection seals
+    negative boundary samples to +1e-4 (no open boundary quads); consistent winding across manifold edges only;
+    per-connected-component outward orientation (V>0 per island); weld; drop collapsed; Taubin λ=0.5 μ=-0.53 (smoothIters);
     analytical grad / welded normals; watertight outward indexed THREE.BufferGeometry; verify_manifold passes; standard MeshNode.
 
 BLENDER DYNTOPO + REMESH (src/geometry/remesh.ts)
@@ -342,5 +349,31 @@ FORWARD-KINEMATIC CHAINS (fk_chain builtin in expr.ts)
     orthonormal right-handed frame (fwd=local+Z,right=local+X,up=local+Y); per segment pitch(about right)->yaw(about up)->roll(about fwd)
     degrees; J_{i+1}=J_i + fwd' * lengths[i]; quaternion propagation + re-orthonormalization (no Euler accumulation); pure;
     feeds sd_chain, tube, create loft, sculpt_curve. (degrees trig; not shadowable; fn name 'fk_chain' rejected.)
+B3D v5.6e (SDF hardening + Organic Remesh/Sculpt + Coherence Verifiers + Kinematics; additive, keeps all v1..v5.5)
+  REMESH / SCULPT HARDENING:
+    remesh mode:voxel voxelSize:s smoothIters:n smooth:k        # smooth>0 smin-combines per-mesh signed distances + smoothK + padding 2s+k -> organic watertight weld
+    sculpt mode:... clamp:true|false=true                       # per-group displacement capped to radius*0.75; pinch never overshoots at; clamp:false raw
+    sculpt_curve mode:... accumulate:true|false=false clamp     # accumulate=false normalizes per-step strength by curve overlap
+      overlap=min(steps,max(1,2*radius/max(1e-6,stepSpacing))); effStrength=strength/overlap; accumulate=true raw per-step strength
+      base TriangleBVH built once when dyntopo disabled; samples projected onto it; closestTriangleOnBvh O(log T); zero-length curve -> DslError
+    sculpt mode:crease with dir / sculpt_curve: pinch perpendicular to stroke tangent (projected out), not sliding along it
+    collapseEdge anti-inversion/quality guard; dyntopo seam-safe welding (1e-5); sculpt snapshot stays watertight (verify_manifold passes)
+  ORGANIC COHERENCE VERIFIERS (Phase-3; 0 triangles; scene + group + node refs):
+    verify_single_component <node>            # each leaf mesh exactly 1 connected component (1e-5 quantized); fails listing extra islands centroids+triCounts
+    verify_no_self_intersect <node>           # BVH broadphase + triTriIntersect; skips shared-vertex + collapsed poles; fails with first (x,y,z)
+    verify_manifold adds at (x,y,z) defectCenter + defectBBox + openEdges/nonManifoldEdges/degenerateTris/componentCount; collapsed poles not defects
+  NEW SDF COMBINATORS inside create sdf (NOT top-level keywords; 0 or >1 children -> union; thickness>0):
+    sdf_mirror axis:x|y|z [smooth:k] { ... }  # smin(child(p), child(reflect(p,axis)), k); AABB mirror+union+k
+    sdf_shell thickness:t { ... }             # abs(child)-t; AABB expand t; minFeature min(child,t)
+    sdf_round radius:r { ... }                # child - r; AABB expand max(0,r)
+    sdf_offset amount:r { ... }               # child - r; AABB expand max(0,r)
+    sd_curve points:list_of_vec3 radii:list_of_float|float [samples:N=24] [smooth:k=0]
+      # CatmullRomCurve3 spline (>=2 finite pts, finite radii non-empty, samples>=2 <=128); interpolated radii -> smooth capsule-chain
+  KINEMATICS (unshadowable; not shadowable by fn):
+    segment_rot(a:vec3, b:vec3, [up:vec3]) -> vec3   # minimal XYZ-Euler degrees mapping local +Y->normalize(b-a); up aligns local +Z;
+      # |b-a|>=1e-9; up nonzero + non-collinear -> else DslError
+    fk_frames(origin,dir,up,lengths,pitchDegs,yawDegs,[rollDegs]) -> list
+      # k+1 frames; each list of 4 vec3 [pos, fwd(+Z), up(+Y), right(+X)]; shares fk_chain quaternion propagation; matching list lengths
+
 ERRORS: syntax/semantic errors carry exact 1-based line + col. Output valid B3D only.
 `;

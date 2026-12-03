@@ -15,13 +15,14 @@ import { buildSurfaceGeometry, buildLoftGeometry, geometryFromRaw, MAX_CREATE_VE
 import type { CreateStmt, CreateStmtInner, ArchSpanStmt, CreateShape, SdfStmt, DyntopoState } from './ast';
 import { buildTube, type TubeParams } from '../geometry/tube';
 import {
-  extractSurfaceNets, sdfAABB, sdfEval, sdfMaxSmoothK, MAX_SDF_VOXELS, type SdfNode, type SdfAABB, type V3,
+  extractSurfaceNetsWithReport, sdfAABB, sdfEval, sdfTotalSmoothMargin, sdfMinFeatureRadius, sdfHasPlane,
+  MAX_SDF_VOXELS, type SdfNode, type SdfAABB, type V3,
 } from '../geometry/sdf';
 import {
   remeshIsotropic, remeshVoxel, refineLocalBotschKobbelt, dyntopoTargetLength, dyntopoFlood,
   DYNTOPO_DEFAULT_DETAIL, DYNTOPO_MIN_L, type DyntopoMethod, type DyntopoMode, type DyntopoState as RemeshDyntopoState,
 } from '../geometry/remesh';
-import { closestPointOnTriangleBvh, type TriangleBVH } from '../geometry/meshQuery';
+import { closestTriangleOnBvh } from '../geometry/meshQuery';
 import { type SymmetryAxis } from '../geometry/modifiers';
 import {
   MAX_TRIS_PER_NODE,
@@ -37,6 +38,7 @@ import {
 } from '../geometry/modifiers';
 import {
   aabbSeparation, buildTriangleBVH, collectMeshes, manifoldReport, meshApart, meshSignature, meshWorldTriangles,
+  meshConnectedComponents, meshSelfIntersections,
   pointInsideMeshBvh, pointToMeshDistBvh, symmetricCheck, trisAABB, type WorldTri,
 } from '../geometry/meshQuery';
 
@@ -758,6 +760,15 @@ export class Interpreter {
         this.pending.push({ kind: 'verify_no_duplicates', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line), tol });
         return;
       }
+      // ---- B3D v5.6e organic coherence verifiers ----
+      case 'verify_single_component': {
+        this.pending.push({ kind: 'verify_single_component', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line) });
+        return;
+      }
+      case 'verify_no_self_intersect': {
+        this.pending.push({ kind: 'verify_no_self_intersect', line: st.line, col: st.col, node: this.resolveRef(st.node, scope, st.line) });
+        return;
+      }
       // ---- transforms & organization ----
       case 'at': { this.requireTargets(scope, 'at', st.line); for (const n of scope.current) setPosition(n, vec3(st.v, scope, st.line)); return; }
       case 'rot': { this.requireTargets(scope, 'rot', st.line); for (const n of scope.current) setRotationDeg(n, vec3(st.v, scope, st.line)); return; }
@@ -844,7 +855,9 @@ export class Interpreter {
       if (p.value.kind === 'bool') return p.value.value ? 1 : 0;
       throw new DslError(`expected numeric value for '${key}'`, line, 1, 'semantic');
     };
-    const resolution = getNum('resolution', 48);
+    const resolutionP = params.find((x) => x.key === 'resolution');
+    const resolutionAuto = resolutionP !== undefined && resolutionP.value.kind === 'ident' && resolutionP.value.value === 'auto';
+    const resolution = resolutionAuto ? 48 : getNum('resolution', 48);
     const voxelSize = getNum('voxelSize', NaN);
     const padding = getNum('padding', NaN);
     const smoothIters = Math.max(0, Math.floor(getNum('smoothIters', 3)));
@@ -868,15 +881,30 @@ export class Interpreter {
 
     const aabb = sdfAABB(root);
     const pad = Number.isFinite(padding) ? padding : undefined;
-    const kMax = sdfMaxSmoothK(root);
-    const geometry = extractSurfaceNets((p) => sdfEval(root, p), aabb, {
+    const smoothMargin = sdfTotalSmoothMargin(root);
+    const nodeName = nameParam(params, scope);
+    const report = extractSurfaceNetsWithReport((p) => sdfEval(root, p), aabb, {
       resolution: Number.isFinite(resolution) ? resolution : 48,
+      ...(resolutionAuto ? { resolutionMode: 'auto' as const } : {}),
       ...(Number.isFinite(voxelSize) ? { voxelSize } : {}),
       ...(bounds ? { bounds } : {}),
       ...(pad !== undefined ? { padding: pad } : {}),
-      smoothIters, smoothK: kMax, maxSdfVoxels: MAX_SDF_VOXELS, line,
+      smoothIters, smoothK: smoothMargin, maxSdfVoxels: MAX_SDF_VOXELS, line,
     }, line);
-    return geometry;
+
+    const label = nodeName ?? 'create sdf';
+    const intentionalPlaneCut = bounds !== undefined && sdfHasPlane(root);
+    if (report.clippedFaces.length > 0 && !intentionalPlaneCut) {
+      this.warnings.push(`create sdf '${label}' L${line}: geometry touched grid boundary on faces ${report.clippedFaces.join(',')}; the surface may be clipped (increase padding or expand bounds)`);
+    }
+    if (report.componentCount > 1) {
+      this.warnings.push(`create sdf '${label}' L${line}: produced ${report.componentCount} disconnected surface islands; verify the SDF composition if a single solid was intended`);
+    }
+    const minFeature = sdfMinFeatureRadius(root);
+    if (minFeature !== null && report.voxelSize > minFeature * 0.85) {
+      this.warnings.push(`create sdf '${label}' L${line}: voxelSize=${report.voxelSize} exceeds 85% of the smallest feature radius ${minFeature}; fine features may be lost or merged (decrease voxelSize or use resolution:auto)`);
+    }
+    return report.geometry;
   }
 
   private runCreateMesh(st: CreateStmt, scope: Scope): THREE.BufferGeometry {
@@ -1219,7 +1247,7 @@ export class Interpreter {
   }
 
   private sculptOpts(params: Param[], scope: Scope, line: number): {
-    mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff; dir?: THREE.Vector3; symmetry?: SymmetryAxis;
+    mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff; dir?: THREE.Vector3; symmetry?: SymmetryAxis; clamp?: boolean;
   } {
     const mode = enumParam(params, 'mode', scope, 'push', line) as SculptMode;
     if (!SCULPT_MODES.has(mode)) throw new DslError(`unknown sculpt mode '${mode}'`, line, 1, 'semantic');
@@ -1238,7 +1266,9 @@ export class Interpreter {
     if ((mode === 'grab' || mode === 'snake_hook') && !dir) throw new DslError(`sculpt mode:${mode} requires dir:vec3|dx,dy,dz`, line, 1, 'semantic');
     const symmetry = enumParam(params, 'symmetry', scope, '', line);
     const sym = symmetry === 'x' || symmetry === 'y' || symmetry === 'z' ? symmetry : undefined;
-    const out: { mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff; dir?: THREE.Vector3; symmetry?: SymmetryAxis } = { mode, at, radius, strength, falloff };
+    const clampP = findParam(params, 'clamp');
+    const clamp = clampP ? !(clampP.value.kind === 'bool' && clampP.value.value === false) : true;
+    const out: { mode: SculptMode; at: THREE.Vector3; radius: number; strength: number; falloff: Falloff; dir?: THREE.Vector3; symmetry?: SymmetryAxis; clamp?: boolean } = { mode, at, radius, strength, falloff, clamp };
     if (dir) out.dir = dir;
     if (sym) out.symmetry = sym;
     return out;
@@ -1352,9 +1382,16 @@ export class Interpreter {
     if (falloff !== 'smooth' && falloff !== 'linear') throw new DslError(`unknown falloff '${falloff}'`, line, 1, 'semantic');
     const symmetry = enumParam(params, 'symmetry', scope, '', line);
     const sym = symmetry === 'x' || symmetry === 'y' || symmetry === 'z' ? symmetry : undefined;
+    // B3D v5.6e clamp + accumulate
+    const clampP = findParam(params, 'clamp');
+    const clamp = clampP ? !(clampP.value.kind === 'bool' && clampP.value.value === false) : true;
+    const accP = findParam(params, 'accumulate');
+    const accumulate = accP ? (accP.value.kind === 'bool' ? accP.value.value : numParam(params, 'accumulate', scope, 0, line) !== 0) : false;
     // curve
     const curve = new THREE.CatmullRomCurve3(points.map((p) => p.clone()), false);
     const curveLen = curve.getLength();
+    // zero-length curve guard BEFORE sampling tangents
+    if (!(curveLen > 1e-6)) throw new DslError(`sculpt_curve curve has zero length`, line, 1, 'semantic');
     let steps = Math.max(12, Math.ceil(curveLen / (radius * 0.35)));
     const sp = findParam(params, 'steps'); if (sp) { const sv = numParam(params, 'steps', scope, steps, line); steps = Math.max(1, Math.floor(sv)); }
     if (steps > MAX_STROKE_STEPS) steps = MAX_STROKE_STEPS;
@@ -1366,25 +1403,33 @@ export class Interpreter {
     let moved = 0;
     for (const n of scope.current) {
       if (n.kind !== 'mesh') continue;
-      moved += this.sculptCurveOnMesh(n, curve, steps, mode, radius, strength, falloff, sym, extraDir, line);
+      moved += this.sculptCurveOnMesh(n, curve, curveLen, steps, mode, radius, strength, falloff, sym, extraDir, clamp, accumulate, line);
     }
     const rec: SculptRecord = { line, col: st.col ?? 1, moved, ...(nodeName === undefined ? {} : { node: nodeName }) };
     this.sculpts.push(rec);
     if (moved === 0) this.warnings.push(`sculpt at L${line}:C${rec.col} moved 0 vertices (out of range)`);
   }
 
-  private sculptCurveOnMesh(n: MeshNode, curve: THREE.CatmullRomCurve3, steps: number, mode: SculptMode, radius: number, strength: number, falloff: Falloff, sym: SymmetryAxis | undefined, extraDir: THREE.Vector3 | undefined, line: number): number {
+  private sculptCurveOnMesh(n: MeshNode, curve: THREE.CatmullRomCurve3, curveLen: number, steps: number, mode: SculptMode, radius: number, strength: number, falloff: Falloff, sym: SymmetryAxis | undefined, extraDir: THREE.Vector3 | undefined, clamp: boolean, accumulate: boolean, line: number): number {
     let moved = 0;
+    // B3D v5.6e overlap normalization (accumulate=false): reduce per-step strength by curve overlap
+    const stepSpacing = curveLen / Math.max(1, steps - 1);
+    const overlap = Math.min(steps, Math.max(1, (2 * radius) / Math.max(1e-6, stepSpacing)));
+    const effStrength = accumulate ? strength : strength / overlap;
+    // when dyntopo is disabled, build the base TriangleBVH ONCE before the step loop and project samples onto it
+    const dynEnabled = n.dyntopo?.enable === true;
+    const baseBvh = dynEnabled ? null : buildTriangleBVH(localWorldTris(n.geometry));
     for (let k = 0; k < steps; k++) {
       const t = steps === 1 ? 0 : k / (steps - 1);
       const sample = curve.getPointAt(t);
       const tangent = curve.getTangentAt(t);
-      // rebuild local BVH from current mesh
-      const bvh = buildTriangleBVH(localWorldTris(n.geometry));
-      // project onto closest point on mesh TriangleBVH
-      const P = closestPointOnTriangleBvh(sample, bvh);
+      if (tangent.lengthSq() > 1e-12) tangent.normalize();
+      // rebuild local BVH from current mesh when dyntopo refines; else project onto the stable base BVH
+      const bvh = dynEnabled ? buildTriangleBVH(localWorldTris(n.geometry)) : baseBvh!;
+      // closest point + face normal on mesh TriangleBVH (O(log T); no per-triangle BVH)
+      const hit = closestTriangleOnBvh(sample, bvh);
+      const P = hit.point; const nrm = hit.normal;
       // local tangent dir for directional brushes: curve tangent re-projected perp to surface normal
-      const nrm = estimateNormalAt(n.geometry, P, bvh);
       let dir = extraDir ? extraDir.clone() : tangent.clone();
       // project tangent perp to normal
       dir.sub(nrm.clone().multiplyScalar(dir.dot(nrm)));
@@ -1392,7 +1437,7 @@ export class Interpreter {
       dir.normalize();
       // dyntopo refinement before brush
       this.applyDyntopoForBrush(n, P, radius, mode, line);
-      moved += applySculpt(n.geometry, { mode, at: P.clone(), radius, strength, falloff, dir, ...(sym ? { symmetry: sym } : {}) });
+      moved += applySculpt(n.geometry, { mode, at: P.clone(), radius, strength: effStrength, falloff, dir, clamp, ...(sym ? { symmetry: sym } : {}) });
     }
     return moved;
   }
@@ -1407,12 +1452,13 @@ export class Interpreter {
     if (mode === 'voxel') {
       const voxelSize = numParam(params, 'voxelSize', scope, 0.1, line); if (voxelSize <= 0) throw new DslError(`remesh voxelSize must be > 0`, line, 1, 'semantic');
       const smoothIters = Math.max(0, Math.floor(numParam(params, 'smoothIters', scope, 3, line)));
+      const smooth = Math.max(0, numParam(params, 'smooth', scope, 0, line));
       // gather triangles in first-root local space; multi-mesh welding
       const triSets: WorldTri[][] = [];
       const firstRoot = current[0]; const invFirst = firstRoot ? worldMatrix(firstRoot).clone().invert() : new THREE.Matrix4();
       for (const n of current) { for (const m of collectMeshes(n)) { triSets.push(meshWorldTriangles(m, worldMatrix(m).clone().multiply(invFirst))); } }
       const totalBefore = totalMeshTris(current);
-      const geometry = remeshVoxel(triSets, { voxelSize, smoothIters, line });
+      const geometry = remeshVoxel(triSets, { voxelSize, smoothIters, smooth, line });
       this.finishRemesh(scope, current, geometry, totalBefore, line, output);
     } else { // isotropic
       const targetLength = numParam(params, 'targetLength', scope, 0.1, line); if (targetLength <= 0) throw new DslError(`remesh targetLength must be > 0`, line, 1, 'semantic');
@@ -1498,7 +1544,8 @@ export class Interpreter {
     }
     // ===================== B3D v4 coherence verifiers (final settled world matrices) =====================
     if (kind === 'verify_manifold' || kind === 'verify_connected' || kind === 'verify_mesh_apart' ||
-        kind === 'verify_inside' || kind === 'verify_symmetric' || kind === 'verify_upright' || kind === 'verify_no_duplicates') {
+        kind === 'verify_inside' || kind === 'verify_symmetric' || kind === 'verify_upright' || kind === 'verify_no_duplicates' ||
+        kind === 'verify_single_component' || kind === 'verify_no_self_intersect') {
       return this.evalV4Contract(p, roots);
     }
     // verify_* need world-space; nodes + parents are settled
@@ -1553,7 +1600,10 @@ export class Interpreter {
           const problems: string[] = [];
           for (const m of meshes) {
             const rep = manifoldReport(m, worldMatrix(m));
-            if (!rep.ok) problems.push(`${m.name ?? m.kind}: ${rep.issues.join('; ')}`);
+            if (!rep.ok) {
+              const at = rep.defectCenter ? ` at (${fmtN(rep.defectCenter.x)},${fmtN(rep.defectCenter.y)},${fmtN(rep.defectCenter.z)})` : '';
+              problems.push(`${m.name ?? m.kind}: ${rep.issues.join('; ')}${at}`);
+            }
           }
           const passed = problems.length === 0;
           return { passed, kind, line, col, message: `verify_manifold ${measured(p.node)}: ${passed ? 'watertight, no NaN/degenerate, V>0' : problems.join(' | ')} ${passed ? 'passed' : 'FAILED'}` };
@@ -1624,6 +1674,28 @@ export class Interpreter {
           }
           const passed = dups.length === 0;
           return { passed, kind, line, col, message: `verify_no_duplicates ${measured(p.node)}: tol=${fmtN(tol)} ${passed ? 'passed' : `FAILED (${dups.slice(0, 6).join(', ')})`}` };
+        }
+        case 'verify_single_component': {
+          const meshes = meshesOf(p.node, roots).filter((m) => m.kind === 'mesh');
+          if (meshes.length === 0) return fail(kind, line, col, `verify_single_component ${measured(p.node)}: no meshes`);
+          const problems: string[] = [];
+          for (const m of meshes) {
+            const comps = meshConnectedComponents(m, worldMatrix(m));
+            if (comps.length !== 1) {
+              const name = m.name ?? m.kind;
+              const extras = comps.map((c, i) => `#${i} triCount=${c.triCount} center=(${fmtN(c.center.x)},${fmtN(c.center.y)},${fmtN(c.center.z)})`);
+              problems.push(`${name}: ${comps.length} connected components (expected 1); islands: ${extras.join('; ')}`);
+            }
+          }
+          const passed = problems.length === 0;
+          return { passed, kind, line, col, message: `verify_single_component ${measured(p.node)}: ${passed ? 'single connected component per mesh' : problems.join(' | ')} ${passed ? 'passed' : 'FAILED'}` };
+        }
+        case 'verify_no_self_intersect': {
+          const tris = meshTrisOf(p.node, roots);
+          const res = meshSelfIntersections(tris);
+          const passed = res.count === 0;
+          const at = res.firstCenter ? ` at (${fmtN(res.firstCenter.x)},${fmtN(res.firstCenter.y)},${fmtN(res.firstCenter.z)})` : '';
+          return { passed, kind, line, col, message: `verify_no_self_intersect ${measured(p.node)}: count=${res.count}${at} ${passed ? 'passed' : 'FAILED'}` };
         }
         default:
           return fail(kind, line, col, `unknown contract kind '${kind}'`);
@@ -1696,7 +1768,7 @@ const ALLOWED_KEYS: Record<PrimKind, Set<string>> = {
 // ---------- helpers ----------
 
 const SCULPT_MODES = new Set(['push','pull','smooth','pinch','draw','inflate','clay','crease','flatten','grab','snake_hook']);
-const SCULPT_KEYS = new Set(['mode', 'at', 'radius', 'strength', 'falloff', 'dir', 'symmetry']);
+const SCULPT_KEYS = new Set(['mode', 'at', 'radius', 'strength', 'falloff', 'dir', 'symmetry', 'clamp']);
 const DISPLACE_KEYS = new Set(['strength', 'scale', 'seed']);
 const DEFORM_KEYS = new Set(['type', 'axis', 'amount', 'dir']);
 
@@ -2671,8 +2743,8 @@ function execLoftBlock(stmts: CreateStmtInner[], scope: Scope, interp: Interpret
 // ===================== B3D v5.5 sculpt_curve / remesh / dyntopo helpers =====================
 
 export const MAX_STROKE_STEPS = 128;
-const SCULPT_CURVE_KEYS = new Set(['mode', 'points', 'radius', 'strength', 'falloff', 'steps', 'symmetry', 'dir']);
-const REMESH_KEYS = new Set(['mode', 'targetLength', 'iterations', 'project', 'voxelSize', 'smoothIters']);
+const SCULPT_CURVE_KEYS = new Set(['mode', 'points', 'radius', 'strength', 'falloff', 'steps', 'symmetry', 'dir', 'clamp', 'accumulate']);
+const REMESH_KEYS = new Set(['mode', 'targetLength', 'iterations', 'project', 'voxelSize', 'smoothIters', 'smooth']);
 const DYNTOPO_KEYS = new Set(['enable', 'method', 'mode', 'detail', 'resolution', 'flood']);
 
 function defaultDyntopo(): DyntopoState { return { enable: false, method: 'subdivide_collapse', mode: 'constant', detail: DYNTOPO_DEFAULT_DETAIL }; }
@@ -2683,15 +2755,6 @@ function localWorldTris(g: THREE.BufferGeometry): WorldTri[] {
   const N = idx ? idx.count : (pos?.count ?? 0);
   for (let i = 0; i + 2 < N; i += 3) { const ia = idx ? idx.getX(i) : i; const ib = idx ? idx.getX(i + 1) : i + 1; const ic = idx ? idx.getX(i + 2) : i + 2; out.push({ a: at(ia), b: at(ib), c: at(ic) }); }
   return out;
-}
-
-function estimateNormalAt(g: THREE.BufferGeometry, p: THREE.Vector3, bvh: TriangleBVH): THREE.Vector3 {
-  void p; void bvh;
-  // estimate from closest triangle; fallback up
-  const tris = localWorldTris(g);
-  let best = Infinity; let n = new THREE.Vector3(0, 1, 0);
-  for (const t of tris) { const cp = closestPointOnTriangleBvh(p, buildTriangleBVH([t])); const d = p.distanceToSquared(cp); if (d < best) { best = d; const e1 = t.b.clone().sub(t.a); const e2 = t.c.clone().sub(t.a); n = e1.cross(e2).normalize(); } }
-  return n;
 }
 
 function totalMeshTris(nodes: SceneNode[]): number { let t = 0; for (const n of nodes) { for (const m of collectMeshes(n)) { if (m.kind === 'mesh') t += triangleCount(m.geometry); } } return t; }
@@ -2760,7 +2823,36 @@ function runSdfStmt(s: SdfStmt, scope: Scope, interp: Interpreter, out: SdfEmitt
       const child: SdfNode = children.length === 1 ? children[0]! : { op: 'union', k: 0, children };
       out.push({ node: { op: 'displace', strength, scale, seed, child }, blend: 'union', k: 0 }); return;
     }
+    // ---- B3D v5.6e combinators ----
+    case 'mirror': {
+      const k = s.smooth ? asNumber(evalValue(s.smooth, scope.vars, scope.fnEnv)) : 0;
+      const child = sdfWrapChild(runSdfBlock(s.children, scope, interp).map((e) => e.node), `sdf_mirror`, s.line);
+      out.push({ node: { op: 'mirror', axis: s.axis, k, child }, blend: 'union', k: 0 }); return;
+    }
+    case 'shell': {
+      const thickness = asNumber(evalValue(s.thickness, scope.vars, scope.fnEnv));
+      if (!(thickness > 0) || !Number.isFinite(thickness)) throw new DslError(`sdf_shell thickness must be > 0, got ${thickness}`, s.line, 1, 'semantic');
+      const child = sdfWrapChild(runSdfBlock(s.children, scope, interp).map((e) => e.node), `sdf_shell`, s.line);
+      out.push({ node: { op: 'shell', thickness, child }, blend: 'union', k: 0 }); return;
+    }
+    case 'round': {
+      const radius = asNumber(evalValue(s.radius, scope.vars, scope.fnEnv));
+      const child = sdfWrapChild(runSdfBlock(s.children, scope, interp).map((e) => e.node), `sdf_round`, s.line);
+      out.push({ node: { op: 'round', radius, child }, blend: 'union', k: 0 }); return;
+    }
+    case 'offset': {
+      const amount = asNumber(evalValue(s.amount, scope.vars, scope.fnEnv));
+      const child = sdfWrapChild(runSdfBlock(s.children, scope, interp).map((e) => e.node), `sdf_offset`, s.line);
+      out.push({ node: { op: 'offset', amount, child }, blend: 'union', k: 0 }); return;
+    }
   }
+}
+
+/** wrap SDF combinator children: 0 -> DslError; 1 -> child; >1 -> union. */
+function sdfWrapChild(children: SdfNode[], what: string, line: number): SdfNode {
+  if (children.length === 0) throw new DslError(`${what} requires at least one child`, line, 1, 'semantic');
+  if (children.length === 1) return children[0]!;
+  return { op: 'union', k: 0, children };
 }
 
 const SDF_DEG = Math.PI / 180;
@@ -2813,6 +2905,9 @@ function lowerSdfPrim(s: Extract<SdfStmt, { kind: 'prim' }>, scope: Scope, inter
       const bvh = buildTriangleBVH(tris);
       node = { op: 'mesh', bvh, offset: num('offset', 0) }; break;
     }
+    case 'sd_curve': {
+      node = lowerSdCurve(scope, P, line); break;
+    }
   }
   // optional transforms at/rot/scale
   if (has('at') || has('rot') || has('scale')) {
@@ -2836,6 +2931,67 @@ function lowerSdfPrim(s: Extract<SdfStmt, { kind: 'prim' }>, scope: Scope, inter
   else if (blendP?.value.kind === 'expr' && blendP.value.expr.kind === 'var') { const n = blendP.value.expr.name; blend = n === 'subtract' || n === 'intersect' ? n : 'union'; }
   const k = num('smooth', 0);
   return { node, blend: blend === 'subtract' || blend === 'intersect' ? blend : 'union', k };
+}
+
+const SD_CURVE_MAX_SAMPLES = 128;
+const SD_CURVE_DEFAULT_SAMPLES = 24;
+
+/** B3D v5.6e `sd_curve`: CatmullRomCurve3 spline -> smooth capsule-chain (`op:'chain'`). */
+function lowerSdCurve(
+  scope: Scope,
+  P: (key: string) => import('./ast').Param | undefined,
+  line: number,
+): SdfNode {
+  const numP = (key: string, dflt: number): number => {
+    const p = P(key); if (!p) return dflt;
+    if (p.value.kind === 'expr') return evalFinite(p.value.expr, scope.vars, line, scope.fnEnv);
+    if (p.value.kind === 'bool') return p.value.value ? 1 : 0;
+    throw new DslError(`sd_curve expected numeric value for '${key}'`, line, 1, 'semantic');
+  };
+  // points: list_of_vec3 (>=2, finite)
+  const pp = P('points');
+  if (!pp) throw new DslError(`sd_curve requires points:list_of_vec3`, line, 1, 'semantic');
+  const ptsList = asList(evalValue(pp.value.kind === 'expr' ? pp.value.expr : { kind: 'num', value: 0 }, scope.vars, scope.fnEnv), 'sd_curve points', line);
+  if (ptsList.length < 2) throw new DslError(`sd_curve requires >= 2 vec3 points, got ${ptsList.length}`, line, 1, 'semantic');
+  const points: THREE.Vector3[] = ptsList.map((it, i) => { const vv = asVec3(it, `sd_curve points[${i}]`, line); return new THREE.Vector3(vv[0], vv[1], vv[2]); });
+  for (const pt of points) { if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y) || !Number.isFinite(pt.z)) throw new DslError(`sd_curve non-finite point`, line, 1, 'semantic'); }
+  // radii: list_of_float | float (non-empty, finite)
+  const m = points.length;
+  let radiiKnots: number[];
+  const rp = P('radii');
+  if (!rp) { radiiKnots = points.map(() => 0); }
+  else {
+    const rv = evalValue(rp.value.kind === 'expr' ? rp.value.expr : { kind: 'num', value: 0 }, scope.vars, scope.fnEnv);
+    if (rv.kind === 'list') {
+      if (rv.value.length === 0) throw new DslError(`sd_curve radii must be non-empty`, line, 1, 'semantic');
+      radiiKnots = rv.value.map((x, i) => asNumber(x, `sd_curve radii[${i}]`, line));
+    } else { const r = asNumber(rv, 'sd_curve radii', line); radiiKnots = points.map(() => r); }
+  }
+  for (let i = 0; i < radiiKnots.length; i++) { if (!Number.isFinite(radiiKnots[i]!)) throw new DslError(`sd_curve radii[${i}] non-finite`, line, 1, 'semantic'); }
+  // samples: finite >=2, clamp <=128
+  let samples = Math.floor(numP('samples', SD_CURVE_DEFAULT_SAMPLES));
+  if (!Number.isFinite(samples)) throw new DslError(`sd_curve samples non-finite`, line, 1, 'semantic');
+  if (samples < 2) samples = 2;
+  if (samples > SD_CURVE_MAX_SAMPLES) samples = SD_CURVE_MAX_SAMPLES;
+  const smooth = numP('smooth', 0);
+  if (!Number.isFinite(smooth)) throw new DslError(`sd_curve smooth non-finite`, line, 1, 'semantic');
+
+  const curve = new THREE.CatmullRomCurve3(points.map((p) => p.clone()), false);
+  const lastKnot = radiiKnots[radiiKnots.length - 1]!;
+  const radiusAt = (t: number): number => {
+    const span = (m - 1); const x = clamp01(t) * span; const lo = Math.floor(x); const frac = x - lo;
+    const a = radiiKnots[Math.min(lo, radiiKnots.length - 1)] ?? lastKnot;
+    const b = radiiKnots[Math.min(lo + 1, radiiKnots.length - 1)] ?? lastKnot;
+    return a + (b - a) * frac;
+  };
+  const sampledPoints: V3[] = []; const sampledRadii: number[] = [];
+  for (let k = 0; k < samples; k++) {
+    const t = k / (samples - 1);
+    const pt = curve.getPointAt(t);
+    sampledPoints.push([pt.x, pt.y, pt.z]);
+    sampledRadii.push(radiusAt(t));
+  }
+  return { op: 'chain', points: sampledPoints, radii: sampledRadii, smooth };
 }
 
 function pnum(p: import('./ast').Param, scope: Scope, _interp: Interpreter, line: number): number {

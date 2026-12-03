@@ -17,7 +17,7 @@ import { DslError } from '../dsl/errors';
 import type { TriangleBVH, WorldTri } from './meshQuery';
 import { buildTriangleBVH, closestPointOnTriangleBvh, trisAABB } from './meshQuery';
 import { recompute, triangleCount, MAX_TRIS_PER_NODE } from './modifiers';
-import { extractSurfaceNets, type SdfAABB } from './sdf';
+import { extractSurfaceNets, smin, type SdfAABB } from './sdf';
 import type { Tri } from './create';
 
 export { MAX_TRIS_PER_NODE };
@@ -228,7 +228,100 @@ function subdivideMarkedEdges(mesh: RemeshMesh, state: RemeshState, marked: Set<
   return splitCount;
 }
 
-/** Collapse edge `(u,v)` to midpoint. Requires link condition + boundary preservation. Returns true. */
+/** triangle quality `4*sqrt(3)*area / (e0^2+e1^2+e2^2)` (1 = equilateral, 0 = degenerate). */
+function triQuality(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3): number {
+  const ux = b.x - a.x; const uy = b.y - a.y; const uz = b.z - a.z;
+  const vx = c.x - a.x; const vy = c.y - a.y; const vz = c.z - a.z;
+  const e0sq = ux * ux + uy * uy + uz * uz;
+  const wx = b.x - c.x; const wy = b.y - c.y; const wz = b.z - c.z;
+  const e1sq = wx * wx + wy * wy + wz * wz;
+  const dx = a.x - c.x; const dy = a.y - c.y; const dz = a.z - c.z;
+  const e2sq = dx * dx + dy * dy + dz * dz;
+  const sumSq = e0sq + e1sq + e2sq;
+  if (sumSq < 1e-24) return 0;
+  const nx = uy * vz - uz * vy; const ny = uz * vx - ux * vz; const nz = ux * vy - uy * vx;
+  const area = 0.5 * Math.sqrt(nx * nx + ny * ny + nz * nz);
+  return (4 * Math.sqrt(3) * area) / sumSq;
+}
+
+/** sorted-vertex-triple key (order-independent duplicate detection). */
+function triKey(a: number, b: number, c: number): string { return [a, b, c].sort((x, y) => x - y).join('_'); }
+
+const COLLAPSE_DEGENERATE_AREA2 = 1e-12;
+const COLLAPSE_MIN_QUALITY = 0.05;
+const COLLAPSE_FOLD_MIN_DOT = 0.1; // reject folds sharper than ~84 degrees
+const NB_NONDEGENERATE_EPS = 1e-12;
+
+/**
+ * **Anti-inversion & quality guard.** Simulate replacing `u`/`v` with `mid = (p_u + p_v)*0.5`
+ * across every alive triangle in `incidentU ∪ incidentV` that is NOT in `edgeTris`.
+ * Reject (`false`, no mutation) if ANY surviving triangle would:
+ *   1. collapse to degenerate area `triArea2 < 1e-12`, OR
+ *   2. flip orientation `nBefore.lengthSq() > 1e-12 && nAfter.dot(nBefore) <= 0`, OR
+ *   3. fold sharply `normalized(nAfter).dot(normalized(nBefore)) < 0.1` (nBefore non-degenerate), OR
+ *   4. suffer extreme aspect-ratio collapse `4*sqrt(3)*area/(e0^2+e1^2+e2^2) < 0.05` when pre-collapse `>= 0.05`, OR
+ *   5. duplicate an already-existing surviving triangle vertex triple.
+ */
+function collapseQualityGuard(mesh: RemeshMesh, state: RemeshState, adj: Adjacency, u: number, v: number, mid: THREE.Vector3, edgeTris: Set<number>): boolean {
+  const incidentU = adj.vertTris[u]!; const incidentV = adj.vertTris[v]!;
+  const candidateTris: number[] = [];
+  const seenT = new Set<number>();
+  for (const t of incidentU) { if (!edgeTris.has(t) && !seenT.has(t)) { seenT.add(t); candidateTris.push(t); } }
+  for (const t of incidentV) { if (!edgeTris.has(t) && !seenT.has(t)) { seenT.add(t); candidateTris.push(t); } }
+
+  const candidateSet = new Set<number>(candidateTris);
+  const vertAlive = (x: number): boolean => state.aliveVert[x] === true;
+  const posOf = (x: number): THREE.Vector3 => (x === u || x === v) ? mid : mesh.verts[x]!.p;
+
+  // already-existing surviving triples NOT affected by this collapse
+  const existingKeys = new Set<string>();
+  for (let t = 0; t < mesh.tris.length; t++) {
+    if (!state.aliveTri[t]) continue;
+    if (candidateSet.has(t) || edgeTris.has(t)) continue;
+    const tr = mesh.tris[t]!;
+    if (!vertAlive(tr.a) || !vertAlive(tr.b) || !vertAlive(tr.c)) continue;
+    existingKeys.add(triKey(tr.a, tr.b, tr.c));
+  }
+
+  const seen = new Set<string>();
+  for (const t of candidateTris) {
+    if (!state.aliveTri[t]) continue;
+    const tr = mesh.tris[t]!;
+    if (!vertAlive(tr.a) || !vertAlive(tr.b) || !vertAlive(tr.c)) continue;
+    // original (pre-collapse) triangle
+    const oa = mesh.verts[tr.a]!.p; const ob = mesh.verts[tr.b]!.p; const oc = mesh.verts[tr.c]!.p;
+    const nBefore = triNormal(oa, ob, oc);
+    const nBeforeSq = nBefore.lengthSq();
+    const nBeforeNonDegenerate = nBeforeSq > NB_NONDEGENERATE_EPS;
+    const qBefore = triQuality(oa, ob, oc);
+    // simulated (post-collapse) triangle: u/v -> mid
+    const a = posOf(tr.a); const b = posOf(tr.b); const c = posOf(tr.c);
+    // triangle could collapse to repeated vertex -> degenerate
+    const nAfter = triNormal(a, b, c);
+    const area2After = nAfter.lengthSq(); // == triArea2
+    // 1. degenerate
+    if (triArea2(a, b, c) < COLLAPSE_DEGENERATE_AREA2 || area2After < COLLAPSE_DEGENERATE_AREA2) return false;
+    // 2. orientation flip
+    if (nBeforeNonDegenerate && nAfter.dot(nBefore) <= 0) return false;
+    // 3. sharp fold (~84 deg)
+    if (nBeforeNonDegenerate && area2After >= COLLAPSE_DEGENERATE_AREA2) {
+      const na = nAfter.clone().normalize(); const nb = nBefore.clone().normalize();
+      if (na.dot(nb) < COLLAPSE_FOLD_MIN_DOT) return false;
+    }
+    // 4. aspect-ratio collapse
+    const qAfter = triQuality(a, b, c);
+    if (qAfter < COLLAPSE_MIN_QUALITY && qBefore >= COLLAPSE_MIN_QUALITY) return false;
+    // 5. duplicate triple
+    // map vertex ids for key: u/v both -> u (post-collapse); other ids unchanged
+    const keyOf = (x: number): number => (x === v ? u : x);
+    const key = triKey(keyOf(tr.a), keyOf(tr.b), keyOf(tr.c));
+    if (seen.has(key) || existingKeys.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
+/** Collapse edge `(u,v)` to midpoint. Requires link condition + boundary preservation + anti-inversion/quality guard. Returns true. */
 export function collapseEdge(mesh: RemeshMesh, state: RemeshState, adj: Adjacency, u: number, v: number, line: number): boolean {
   if (!state.aliveVert[u] || !state.aliveVert[v]) return false;
   if (!linkCondition(adj, u, v, true)) return false;
@@ -236,6 +329,8 @@ export function collapseEdge(mesh: RemeshMesh, state: RemeshState, adj: Adjacenc
   // gather incident tris of u/v
   const incidentU = adj.vertTris[u]!.slice(); const incidentV = adj.vertTris[v]!.slice();
   const edgeTris = new Set(adj.edges[adj.edgeMap.get(edgeKey(u, v))!]!.tris);
+  // anti-inversion & quality guard BEFORE any mutation
+  if (!collapseQualityGuard(mesh, state, adj, u, v, mid, edgeTris)) return false;
   // remove the two edge tris
   for (const t of edgeTris) state.aliveTri[t] = false;
   // remap u/v -> u (midpoint); drop degenerate + duplicate
@@ -469,8 +564,8 @@ export function remeshIsotropic(g: THREE.BufferGeometry, opts: IsotropicOpts): T
   return out;
 }
 
-/** weld co-located vertices (quantized) + remap; drop degenerate. */
-function weldRemeshMesh(mesh: RemeshMesh): RemeshMesh {
+/** weld co-located vertices (quantized `1e-5`) + remap; drop degenerate. */
+export function weldRemeshMesh(mesh: RemeshMesh): RemeshMesh {
   const Q = 1e-5; const key = (p: THREE.Vector3): string => `${Math.round(p.x / Q)},${Math.round(p.y / Q)},${Math.round(p.z / Q)}`;
   const map = new Map<string, number>(); const verts: RemeshVertex[] = []; const remap = new Array<number>(mesh.verts.length).fill(-1);
   for (let i = 0; i < mesh.verts.length; i++) { const k = key(mesh.verts[i]!.p); let id = map.get(k); if (id === undefined) { id = verts.length; map.set(k, id); verts.push({ p: mesh.verts[i]!.p.clone() }); } remap[i] = id; }
@@ -480,7 +575,7 @@ function weldRemeshMesh(mesh: RemeshMesh): RemeshMesh {
 
 // ---------------- Blender voxel remesh + multi-mesh welding ----------------
 
-export interface VoxelRemeshOpts { voxelSize: number; smoothIters?: number; line?: number; }
+export interface VoxelRemeshOpts { voxelSize: number; smoothIters?: number; line?: number; /** B3D v5.6e organic smooth blend `k`. */ smooth?: number; }
 
 /** `remesh mode:voxel`. combined union SDF + Dual Surface Nets + Taubin; one watertight mesh. */
 export function remeshVoxel(triSets: WorldTri[][], opts: VoxelRemeshOpts): THREE.BufferGeometry {
@@ -489,11 +584,15 @@ export function remeshVoxel(triSets: WorldTri[][], opts: VoxelRemeshOpts): THREE
   // per-mesh BVH
   const bvhs = triSets.filter((t) => t.length > 0).map((t) => buildTriangleBVH(t));
   if (bvhs.length === 0) throw new DslError(`remesh voxel: no input triangles`, line, 1, 'semantic');
+  // organic smooth blending: smin across per-mesh signed distances when smooth > 0
+  const smooth = Math.max(0, opts.smooth ?? 0);
   // combined union SDF
   const unionSdf = (p: THREE.Vector3): number => {
     let best = Infinity;
     for (const bvh of bvhs) {
-      const d = signedDistBvh(p, bvh); if (d < best) best = d;
+      const d = signedDistBvh(p, bvh);
+      if (best === Infinity) best = d;
+      else best = smooth > 0 ? smin(best, d, smooth) : Math.min(best, d);
     }
     return best === Infinity ? s : best;
   };
@@ -507,7 +606,7 @@ export function remeshVoxel(triSets: WorldTri[][], opts: VoxelRemeshOpts): THREE
   const aabb: SdfAABB = { min: [minx, miny, minz], max: [maxx, maxy, maxz] };
   const p = new THREE.Vector3();
   return extractSurfaceNets((q) => { p.set(q[0], q[1], q[2]); return unionSdf(p); }, aabb, {
-    voxelSize: s, padding: 2 * s, smoothIters: opts.smoothIters ?? 3, line,
+    voxelSize: s, padding: 2 * s + smooth, smoothK: smooth, smoothIters: opts.smoothIters ?? 3, line,
   }, line);
 }
 
@@ -553,7 +652,10 @@ export function refineLocalBotschKobbelt(g: THREE.BufferGeometry, brushCenter: T
   // Bounded local Botsch-Kobbelt. Every pass is a single O(N) sweep on one adjacency snapshot;
   // hard sweep/iteration caps + `MAX_TRIS_PER_NODE` guarantee termination.
   const reach = brushRadius * 1.25;
-  let mesh = meshToRemesh(g);
+  // seam-safe welding (quantized 1e-5) so UV/hard-edge seams aren't torn as open boundaries
+  let mesh = weldRemeshMesh(meshToRemesh(g));
+  // nothing to refine on an empty/degenerate mesh; leave `g` untouched
+  if (mesh.tris.length === 0) return;
   const state = makeState(mesh);
   const maxTri = Math.min(MAX_TRIS_PER_NODE, Math.max(64, mesh.tris.length * 8 + 1024));
   const splitThresh = (4 / 3) * L; const collapseThresh = (4 / 5) * L;
