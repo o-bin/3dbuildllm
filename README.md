@@ -50,6 +50,10 @@ Como he mencionado anteriormente, esto es opcional, puedes usar casi cualquier m
 
 Puedes usar OpenCode o bien la interfaz de Gemini AI Studio se adaptan muy bien, las recomiendo o bien usar ambos puede mejorar el resultado.
 
+**¿Comó puedo exportar a Blender?**
+
+En la interfaz de la App puedes encontrar una opción para exportar como un ```.glb``` las versiones de Blender modernas deberían ser capaz de soportar el formato ```*.glb```
+
 # Contributing
 Agradecería aquellas personas que quisieran contribuir a 3dbuildllm ¡las contribuciones siempre son bienvenidas!
 
