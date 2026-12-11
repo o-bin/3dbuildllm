@@ -20,7 +20,7 @@
 
 ## Explicación de cómo funciona 3dbuildllm
 
-Un LLM que solo genera texto y no puede ver imágenes ni puede por si solo generar modelos 3D, el proyecto lo resuelve aprovechando una de las mejores áreas principales en donde un modelo de lenguaje rinde mucho mejor: en la programación.
+Un LLM que solo genera texto no puede ver imágenes ni puede por si solo generar modelos 3D, el proyecto lo resuelve aprovechando una de las mejores áreas principales en donde un modelo de lenguaje rinde mucho mejor: en la programación.
 
 3dbuildllm dispone de un pseudolenguaje de programación que les permiten modelar modelos 3D atraves de la deducción matemática.
 
