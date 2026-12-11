@@ -5,7 +5,7 @@ Para poder contribuir al proyecto deberás seguir las alineaciones del autor pri
 
 2. Cuando el autor publique el issue, y las características requeridas para la siguiente versión, siga esas alineaciones explicitamente.
 
-3. Una vez implementada las característica solicitada por favor subirla como un pull request, el autor las revisará antes de integrarlas a la versión oficial
+3. Una vez implementada la característica solicitada por favor subirla como un pull request, el autor las revisará antes de integrarlas a la versión oficial
 
 ## ¿Quieres proponer una nueva mejora al proyecto?
 
