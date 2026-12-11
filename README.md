@@ -26,7 +26,7 @@ Un LLM que solo genera texto no puede ver imágenes ni puede por si solo generar
 
 ## Instalación
 
-Debes de tener instalado ```npm``` para poder compilar el proyecto además de ```git``` para poder clonar el repositorio primero **(requerido)** Se recomienda hacer este procedimiento en linux. Sin embargo, es completamente posible haberlo en Windows 10 en adelante.
+Debes de tener instalado ```npm``` para poder compilar el proyecto además de ```git``` para poder clonar el repositorio primero **(requerido)** Se recomienda hacer este procedimiento en linux. Sin embargo, es completamente posible hacerlo en Windows 10 en adelante.
 
 ```bash
   git clone -b v5.6-experimental-release https://github.com/o-bin/3dbuildllm.git
